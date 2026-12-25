@@ -200,12 +200,13 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         student_id = session.get("student_id")
         if not student_id:
             return jsonify(message="Verify the student first."), 401
+        data = request.get_data()  # before taking the lock, so a stalled upload cannot hold it
         monitor = monitors.setdefault(student_id, Monitor())
         # Refused, not queued: otherwise one student's pictures could pile up and delay everyone's.
         if not monitor.checking.acquire(blocking=False):
             return jsonify(message="Your last picture is still being checked."), 429
         try:
-            image = read_image(request.get_data())
+            image = read_image(data)
             if image is None:
                 return jsonify(message="That is not an image."), 400
             if image.shape[0] * image.shape[1] > MAX_FRAME_PIXELS:

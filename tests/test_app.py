@@ -1,5 +1,6 @@
 """Web app tests. A stand-in detector is used, so no model is needed."""
 
+import io
 import ssl
 import subprocess
 import sys
@@ -132,6 +133,37 @@ def test_a_student_has_one_picture_checked_at_a_time(web, client, other, detecto
     release.set()
     first.join()
     assert answers == [200] and send(second_tab).status_code == 200
+
+
+def test_a_stalled_upload_does_not_block_the_next_picture(web, client):
+    client.post("/verify_student", json=ASHA)
+    reading, release = threading.Event(), threading.Event()
+
+    class Stalled(io.BytesIO):
+        def readinto(self, buffer):
+            reading.set()
+            release.wait(5)
+            return super().readinto(buffer)
+
+    stalled_tab = web.test_client()
+    stalled_tab.post("/verify_student", json=ASHA)
+    first = threading.Thread(target=lambda: stalled_tab.post("/analyze_frame", input_stream=Stalled(JPEG)))
+    first.start()
+    assert reading.wait(5)
+    answer = send(client).status_code
+    release.set()
+    first.join()
+    assert answer == 200
+
+
+def test_the_next_picture_is_checked_after_a_failed_one(client, detector):
+    client.post("/verify_student", json=ASHA)
+    working = detector.analyse
+    detector.analyse = lambda image, reference=None: 1 / 0
+    assert send(client).status_code == 500
+    detector.analyse = working
+    assert send(client, b"not an image").status_code == 400
+    assert send(client).status_code == 200
 
 
 def test_event_time_is_when_the_picture_arrived(client, detector, tmp_path, monkeypatch):
