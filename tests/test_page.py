@@ -7,7 +7,7 @@ import pytest
 from werkzeug.serving import make_server
 
 import app as guardian
-from test_app import ASHA, FakeDetector
+from test_app import FakeDetector, add
 
 pytest.importorskip("playwright")
 from playwright.sync_api import Error, sync_playwright  # noqa: E402
@@ -50,17 +50,16 @@ def detector():
 
 @pytest.fixture
 def page(browser, tmp_path, detector):
-    """The page with the student's details filled in, on a phone-sized screen."""
+    """The page with the student's ID and code filled in, on a phone-sized screen."""
     web = guardian.create_app(tmp_path, detector)
-    web.test_cli_runner().invoke(args=["add-student", *ASHA.values()])
+    code = add(web)
     server = make_server("127.0.0.1", 0, web, threaded=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     page = browser.new_page(viewport={"width": 320, "height": 640})
     page.add_init_script(SETUP)
     page.goto(f"http://127.0.0.1:{server.server_port}")
-    page.get_by_label("Student ID").fill(ASHA["student_id"])
-    page.get_by_label("Name").fill(ASHA["student_name"])
-    page.get_by_label("Email").fill(ASHA["student_email"])
+    page.get_by_label("Student ID").fill("S1")
+    page.get_by_label("Access code").fill(code)
     yield page
     page.close()
     server.shutdown()
@@ -153,6 +152,7 @@ def test_a_browser_without_abort_signal_timeout_works(page):
 
 
 def test_the_threshold_box_shows_the_students_own_value_after_a_new_sign_in(page):
+    code = page.get_by_label("Access code").input_value()
     verify(page)
     status(page, "All clear")
     page.locator("#threshold").fill("0.5")
@@ -161,9 +161,8 @@ def test_the_threshold_box_shows_the_students_own_value_after_a_new_sign_in(page
     page.context.clear_cookies()
     page.reload()
     assert page.locator("#threshold").input_value() == "0.7"
-    page.get_by_label("Student ID").fill(ASHA["student_id"])
-    page.get_by_label("Name").fill(ASHA["student_name"])
-    page.get_by_label("Email").fill(ASHA["student_email"])
+    page.get_by_label("Student ID").fill("S1")
+    page.get_by_label("Access code").fill(code)
     verify(page)
     status(page, "All clear")
     assert page.locator("#threshold").input_value() == "0.5"

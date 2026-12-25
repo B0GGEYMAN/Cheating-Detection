@@ -1,6 +1,7 @@
 """AI Guardian: a small web app that watches a webcam during an online exam."""
 
 import datetime
+import hashlib
 import math
 import os
 import re
@@ -31,8 +32,6 @@ REPEAT_AFTER = 30  # seconds before the same finding is logged again
 # Seconds without a frame after which "in a row" starts again. A crowded server can take a minute or more
 # between two pictures of one student; after five minutes it is a new sitting.
 MAX_GAP = 300
-MAX_FAILURES = 5  # wrong sign-ins for one student id
-FAILURE_WINDOW = 60  # seconds in which they are counted
 STUDENT_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")
 
 SCHEMA = """
@@ -94,6 +93,18 @@ def timestamp(moment: datetime.datetime) -> str:
     return moment.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def digest(code: str) -> str:
+    """Access codes are stored as this hash. Capitals, spaces and hyphens do not matter when a student types one."""
+    return hashlib.sha256(re.sub(r"[\W_]", "", code).lower().encode()).hexdigest()
+
+
+def give_new_code(student_id: str) -> None:
+    """Replace the student's access code and show the new one to the examiner, once."""
+    code = secrets.token_hex(6)
+    query("UPDATE students SET code = ? WHERE id = ?", (digest(code), student_id))
+    click.echo(f"Access code for {student_id}: {code[:4]}-{code[4:8]}-{code[8:]} (it is not shown again)")
+
+
 def log_event(event: str) -> None:
     query("INSERT INTO logs (timestamp, event) VALUES (?, ?)", (timestamp(datetime.datetime.now()), event))
 
@@ -145,12 +156,12 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         (app.config["DATA_DIR"] / folder).mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(app.config["DATA_DIR"] / "proctoring.db")) as db, db:
         db.executescript(SCHEMA)
+        if "code" not in [column[1] for column in db.execute("PRAGMA table_info(students)")]:
+            db.execute("ALTER TABLE students ADD COLUMN code TEXT NOT NULL DEFAULT ''")  # matches no code
 
     lock = threading.Lock()  # guards ``state``: the models check one picture at a time
     state = {"detector": detector, "faces": {}}
     monitors: dict[str, Monitor] = {}  # by student id
-    sign_in_lock = threading.Lock()  # guards ``failures``
-    failures: list[tuple[str, float]] = []  # student id and time of recent wrong sign-ins
 
     def reference_face(student_id: str):
         """The registered face, or None when no photo was added."""
@@ -159,6 +170,11 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
             image = read_image(photo.read_bytes()) if photo.exists() else None
             state["faces"][student_id] = None if image is None else state["detector"].encode_face(image)
         return state["faces"][student_id]
+
+    def signed_in() -> bool:
+        """Whether this browser signed in with the code that is valid now."""
+        who = session.get("student_id"), session.get("code")
+        return bool(query("SELECT 1 FROM students WHERE id = ? AND code = ?", who))
 
     @app.get("/")
     def index():
@@ -169,25 +185,14 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
     def verify_student():
         data = request.get_json(silent=True)
         data = data if isinstance(data, dict) else {}
-        student_id, *given = (str(data.get(key, "")).strip() for key in ("student_id", "student_name", "student_email"))
-        if not STUDENT_ID.fullmatch(student_id):
-            student_id = ""  # never registered
-        now = time.monotonic()
-        with sign_in_lock:
-            failures[:] = [(who, when) for who, when in failures if now - when < FAILURE_WINDOW]
-            tries = sum(who == student_id for who, _ in failures)
-            # A student who is already signed in may always restart a dropped camera.
-            if tries >= MAX_FAILURES and session.get("student_id") != student_id:
-                return jsonify(message="Too many wrong attempts. Wait a minute, then try again."), 429
-            rows = query("SELECT * FROM students WHERE id = ?", (student_id,))
-            if not rows or [v.casefold() for v in given] != [rows[0][k].casefold() for k in ("name", "email")]:
-                failures.append((student_id, now))
-                log_event("Failed student verification")
-                return jsonify(message="These details do not match a registered student."), 403
-        session["student_id"] = student_id
+        student_id, code = str(data.get("student_id", "")).strip(), digest(str(data.get("access_code", "")))
+        known = STUDENT_ID.fullmatch(student_id) and query("SELECT * FROM students WHERE id = ? AND code = ?", (student_id, code))
+        if not known:  # Tries are not limited: nobody can guess 48 random bits, but a limit could lock the student out.
+            return jsonify(message="This ID and access code do not match. Your examiner can give you a new code."), 403
+        session["student_id"], session["code"] = student_id, code
         log_event(f"Student {student_id} verified")
         threshold = monitors.setdefault(student_id, Monitor()).threshold
-        return jsonify(message=f"Verified. Good luck, {rows[0]['name']}.", threshold=threshold)
+        return jsonify(message=f"Verified. Good luck, {known[0]['name']}.", threshold=threshold)
 
     @app.post("/set_threshold")
     def set_threshold():
@@ -207,9 +212,9 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
     def analyze_frame():
         """Check one JPEG frame sent by the page."""
         taken = datetime.datetime.now()  # before waiting for the models
-        student_id = session.get("student_id")
-        if not student_id:
-            return jsonify(message="Verify the student first."), 401
+        if not signed_in():
+            return jsonify(message="Sign in first."), 401
+        student_id = session["student_id"]
         data = request.get_data()  # before taking the lock, so a stalled upload cannot hold it
         monitor = monitors.setdefault(student_id, Monitor())
         # Refused, not queued: otherwise one student's pictures could pile up and delay everyone's.
@@ -277,13 +282,22 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
                 (detector or load_detector()).encode_face(image)
             except ValueError as error:
                 raise click.BadParameter(str(error), param_hint="--photo") from error
-        try:
-            query("INSERT INTO students (id, name, email) VALUES (?, ?, ?)", (student_id, name.strip(), email.strip()))
-        except sqlite3.IntegrityError:
-            raise click.ClickException(f"Student {student_id} is already registered.") from None
+        known = query("SELECT name FROM students WHERE id = ?", (student_id,))
+        if known and known[0]["name"].casefold() != name.strip().casefold():  # or old findings would get a new name
+            raise click.ClickException(f"{student_id} already belongs to {known[0]['name']}.")
+        query("INSERT OR REPLACE INTO students (id, name, email) VALUES (?, ?, ?)", (student_id, name.strip(), email.strip()))
         if photo:
             shutil.copyfile(photo, app.config["DATA_DIR"] / "faces" / student_id)
         click.echo(f"Registered {student_id}{'' if photo else ' without a photo, so faces will not be matched'}.")
+        give_new_code(student_id)
+
+    @app.cli.command("new-code")
+    @click.argument("student_id")
+    def new_code(student_id):
+        """Replace a student's access code. Whoever signed in with the old one has to sign in again."""
+        if not query("SELECT 1 FROM students WHERE id = ?", (student_id,)):
+            raise click.ClickException(f"Student {student_id} is not registered.")
+        give_new_code(student_id)
 
     return app
 

@@ -37,7 +37,18 @@ flask add-student S1 "Asha Rao" asha@example.com --photo asha.jpg
 python app.py
 ```
 
-Open <http://127.0.0.1:5000>, enter the same details and allow the camera. The first start downloads the EfficientDet weights. Without `--photo`, everything works except face matching.
+`flask add-student` prints an access code, for example `3f9a-1c2e-77b0`. Give it to the student in private: whoever has the ID and the code can sign in as that student. Capitals, spaces and hyphens do not matter when it is typed.
+
+Open <http://127.0.0.1:5000>, enter the ID and the code and allow the camera. The first start downloads the EfficientDet weights. Without `--photo`, everything works except face matching.
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `flask add-student ID NAME EMAIL [--photo FILE]` | registers a student and prints the access code. For an ID that exists it replaces the email, the photo and the code, but only if the name is the same |
+| `flask new-code ID` | replaces a lost or shared code. Whoever signed in with the old one has to sign in again |
+
+Students from a version without access codes stay registered, but each needs `flask new-code ID` once.
 
 ### Optional settings
 
@@ -72,7 +83,7 @@ pytest
 
 - This is a prototype. Its accuracy has not been measured on real exams.
 - A finding is a reason to look at the saved picture, not proof of cheating. Reading, thinking or poor light can trigger one.
-- A student's details are not a password: a classmate who knows all three can sign in as them. Five wrong attempts for one ID in a minute block new sign-ins with it until the minute is over, so someone who keeps guessing can delay a student's first sign-in, a minute at a time. Students who are already signed in are not affected.
+- Wrong access codes are not counted or limited, so nobody can lock a student out. A code has 48 random bits, too many to guess over a network.
 - Students can change their own threshold from the page, which suits a demo but not a real exam. Each change is written to the `logs` table.
 - The student's face must be at least about 80 pixels wide in the 640-pixel picture, so they need to sit fairly close.
 - Head direction is a rough guess and does not track the eyes.

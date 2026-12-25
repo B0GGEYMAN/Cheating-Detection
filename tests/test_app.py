@@ -1,6 +1,8 @@
 """Web app tests. A stand-in detector is used, so no model is needed."""
 
 import io
+import re
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -15,8 +17,24 @@ import app as guardian
 from detector import Detector, Finding, head_direction, letterbox
 
 JPEG = cv2.imencode(".jpg", np.full((48, 64, 3), 128, np.uint8))[1].tobytes()
-ASHA = {"student_id": "S1", "student_name": "Asha Rao", "student_email": "asha@example.com"}
-BEN = {"student_id": "S2", "student_name": "Ben", "student_email": "ben@example.com"}
+
+
+def add(web, student_id="S1", name="Asha Rao", *options) -> str:
+    """Register a student and return the access code that the examiner sees."""
+    result = web.test_cli_runner().invoke(args=["add-student", student_id, name, f"{student_id}@example.com", *options])
+    assert result.exit_code == 0, result.output
+    return re.search(r"\b[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}\b", result.output)[0]
+
+
+def try_code(client, code, student_id="S1"):
+    return client.post("/verify_student", json={"student_id": student_id, "access_code": code})
+
+
+def sign_in(web, code, student_id="S1"):
+    """A browser in which the student has signed in."""
+    client = web.test_client()
+    assert try_code(client, code, student_id).status_code == 200
+    return client
 
 
 class FakeDetector:
@@ -43,18 +61,21 @@ def web(tmp_path, detector):
 
 
 @pytest.fixture
-def client(web):
-    assert web.test_cli_runner().invoke(args=["add-student", "S1", "Asha Rao", "asha@example.com"]).exit_code == 0
-    return web.test_client()
+def code(web):
+    """Asha's access code. Her id is S1."""
+    return add(web)
 
 
 @pytest.fixture
-def other(web, client):
-    """A second student, already verified."""
-    web.test_cli_runner().invoke(args=["add-student", *BEN.values()])
-    other = web.test_client()
-    assert other.post("/verify_student", json=BEN).status_code == 200
-    return other
+def client(web, code):
+    """Asha, signed in."""
+    return sign_in(web, code)
+
+
+@pytest.fixture
+def other(web):
+    """A second student, signed in."""
+    return sign_in(web, add(web, "S2", "Ben"), "S2")
 
 
 def send(client, data=JPEG):
@@ -70,48 +91,72 @@ def test_page_loads(client):
     assert 'value="0.7"' in page and page.rstrip().endswith("</html>")
 
 
-def test_verification(client):
-    assert client.post("/verify_student", json=ASHA | {"student_name": "asha rao"}).status_code == 200
-    for wrong in (ASHA | {"student_id": "S2"}, ASHA | {"student_email": "x@example.com"}, {}, []):
-        assert client.post("/verify_student", json=wrong).status_code == 403
+def test_knowing_a_classmates_details_is_not_enough_to_sign_in(web, code):
+    details = {"student_id": "S1", "student_name": "Asha Rao", "student_email": "S1@example.com"}
+    assert web.test_client().post("/verify_student", json=details).status_code == 403
+    for wrong in ("", "Asha Rao", "S1@example.com", code[:-1], add(web, "S2", "Ben")):
+        assert try_code(web.test_client(), wrong).status_code == 403
 
 
-def test_signing_in_returns_the_students_threshold(client):
-    assert client.post("/verify_student", json=ASHA).json["threshold"] == guardian.DEFAULT_THRESHOLD
+@pytest.mark.parametrize("body", [{}, [], None, {"student_id": "S1"}, {"access_code": "x"}])
+def test_incomplete_sign_ins_are_refused(web, code, body):
+    assert web.test_client().post("/verify_student", json=body).status_code == 403
+
+
+def test_the_code_may_be_typed_with_capitals_spaces_or_without_hyphens(web, code):
+    for typed in (code, code.upper(), code.replace("-", ""), f" {code.replace('-', ' ')} ", code.replace("-", "\u2013")):
+        assert try_code(web.test_client(), typed).status_code == 200
+
+
+def test_wrong_tries_cannot_lock_a_student_out(web, code):
+    for _ in range(50):
+        assert try_code(web.test_client(), "0000-0000-0000").status_code == 403
+    assert try_code(web.test_client(), code).status_code == 200
+
+
+def test_the_code_is_not_stored(web, code, tmp_path):
+    stored = (tmp_path / "proctoring.db").read_bytes()
+    assert code.encode() not in stored and code.replace("-", "").encode() not in stored
+
+
+def test_a_new_code_replaces_the_old_one_and_ends_its_sign_ins(web, code, client):
+    result = web.test_cli_runner().invoke(args=["new-code", "S1"])
+    new = re.search(r"\b[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}\b", result.output)[0]
+    assert try_code(web.test_client(), code).status_code == 403
+    assert send(client).status_code == 401  # whoever knew the old code is out
+    assert send(sign_in(web, new)).status_code == 200
+    assert web.test_cli_runner().invoke(args=["new-code", "S9"]).exit_code != 0
+
+
+def test_students_from_an_older_database_need_only_a_new_code(tmp_path, detector):
+    with sqlite3.connect(tmp_path / "proctoring.db") as db:
+        db.execute("CREATE TABLE students (id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL)")
+        db.execute("INSERT INTO students VALUES ('OLD', 'Old', 'old@example.com')")
+    db.close()
+    web = guardian.create_app(tmp_path, detector)
+    assert try_code(web.test_client(), "", "OLD").status_code == 403
+    result = web.test_cli_runner().invoke(args=["new-code", "OLD"])
+    assert send(sign_in(web, re.search(r"\w{4}-\w{4}-\w{4}", result.output)[0], "OLD")).status_code == 200
+
+
+def test_signing_in_returns_the_students_threshold(client, code):
+    assert try_code(client, code).json["threshold"] == guardian.DEFAULT_THRESHOLD
     client.post("/set_threshold", json={"threshold": 0.5})
-    assert client.post("/verify_student", json=ASHA).json["threshold"] == 0.5
+    assert try_code(client, code).json["threshold"] == 0.5
 
 
-def test_wrong_guesses_do_not_stop_a_signed_in_student_from_restarting(web, client):
-    client.post("/verify_student", json=ASHA)
-    stranger = web.test_client()
-    for _ in range(guardian.MAX_FAILURES):
-        stranger.post("/verify_student", json=ASHA | {"student_name": "?"})
-    assert stranger.post("/verify_student", json=ASHA).status_code == 429
-    assert client.post("/verify_student", json=ASHA).status_code == 200
+@pytest.mark.parametrize("strange", ["\ud800", "S1\0", "x" * 100_000, ["S1"], None, 1e400], ids=range(6))
+def test_strange_student_ids_and_codes_are_refused(web, code, strange):
+    assert try_code(web.test_client(), code, strange).status_code == 403
+    assert try_code(web.test_client(), strange).status_code == 403
 
 
-@pytest.mark.parametrize("student_id", ["\ud800", "S1\0", "x" * 100_000, ["S1"], None, 1e400])
-def test_strange_student_ids_are_refused(client, student_id):
-    assert client.post("/verify_student", json=ASHA | {"student_id": student_id}).status_code == 403
-
-
-def test_guessing_a_students_details_is_slowed_down(client, other, monkeypatch):
-    for guess in range(guardian.MAX_FAILURES):
-        assert client.post("/verify_student", json=ASHA | {"student_email": f"{guess}@example.com"}).status_code == 403
-    assert client.post("/verify_student", json=ASHA).status_code == 429
-    assert other.post("/verify_student", json=BEN).status_code == 200  # only the guessed id has to wait
-    monkeypatch.setattr(guardian, "FAILURE_WINDOW", 0)
-    assert client.post("/verify_student", json=ASHA).status_code == 200
-
-
-def test_frames_and_events_need_a_verified_student(client):
-    assert send(client).status_code == 401
-    assert client.get("/detections").status_code == 401
+def test_frames_and_events_need_a_verified_student(web):
+    assert send(web.test_client()).status_code == 401
+    assert web.test_client().get("/detections").status_code == 401
 
 
 def test_event_is_confirmed_logged_once_and_saved(client, detector, tmp_path):
-    client.post("/verify_student", json=ASHA)
     detector.findings = [Finding("Cell phone", 0.9)]
     assert send(client).json == {"findings": [{"label": "Cell phone", "confidence": 0.9}]}
     assert labels(client) == []  # one frame is not enough
@@ -120,16 +165,15 @@ def test_event_is_confirmed_logged_once_and_saved(client, detector, tmp_path):
     assert len(list((tmp_path / "frames").iterdir())) == 1
 
 
-def test_verifying_again_does_not_reset_what_was_seen(client, detector):
+def test_verifying_again_does_not_reset_what_was_seen(client, code, detector):
     detector.findings = [Finding("Cell phone", 0.9)]
     for _ in range(6):
-        client.post("/verify_student", json=ASHA)
+        try_code(client, code)
         send(client)
     assert labels(client) == ["Cell phone"]
 
 
-def test_a_student_has_one_picture_checked_at_a_time(web, client, other, detector):
-    client.post("/verify_student", json=ASHA)
+def test_a_student_has_one_picture_checked_at_a_time(web, client, code, detector):
     started, release = threading.Event(), threading.Event()
 
     def slow_analyse(image, reference=None):
@@ -142,16 +186,14 @@ def test_a_student_has_one_picture_checked_at_a_time(web, client, other, detecto
     first = threading.Thread(target=lambda: answers.append(send(client).status_code))
     first.start()
     assert started.wait(5)
-    second_tab = web.test_client()
-    assert second_tab.post("/verify_student", json=ASHA).status_code == 200  # does not wait for the models
+    second_tab = sign_in(web, code)  # does not wait for the models
     assert send(second_tab).status_code == 429
     release.set()
     first.join()
     assert answers == [200] and send(second_tab).status_code == 200
 
 
-def test_a_stalled_upload_does_not_block_the_next_picture(web, client):
-    client.post("/verify_student", json=ASHA)
+def test_a_stalled_upload_does_not_block_the_next_picture(web, client, code):
     reading, release = threading.Event(), threading.Event()
 
     class Stalled(io.BytesIO):
@@ -160,8 +202,7 @@ def test_a_stalled_upload_does_not_block_the_next_picture(web, client):
             release.wait(5)
             return super().readinto(buffer)
 
-    stalled_tab = web.test_client()
-    stalled_tab.post("/verify_student", json=ASHA)
+    stalled_tab = sign_in(web, code)
     first = threading.Thread(target=lambda: stalled_tab.post("/analyze_frame", input_stream=Stalled(JPEG)))
     first.start()
     assert reading.wait(5)
@@ -172,7 +213,6 @@ def test_a_stalled_upload_does_not_block_the_next_picture(web, client):
 
 
 def test_the_next_picture_is_checked_after_a_failed_one(client, detector):
-    client.post("/verify_student", json=ASHA)
     working = detector.analyse
     detector.analyse = lambda image, reference=None: 1 / 0
     assert send(client).status_code == 500
@@ -193,7 +233,6 @@ def test_event_time_is_when_the_picture_arrived(client, detector, tmp_path, monk
         clock[0] += guardian.datetime.timedelta(seconds=5)
         return [Finding("Book", 0.9)]
 
-    client.post("/verify_student", json=ASHA)
     monkeypatch.setattr(guardian.datetime, "datetime", Clock)
     detector.analyse = slow_analyse
     send(client), send(client)
@@ -202,7 +241,6 @@ def test_event_time_is_when_the_picture_arrived(client, detector, tmp_path, monk
 
 
 def test_threshold_decides_what_counts(client, detector):
-    client.post("/verify_student", json=ASHA)
     detector.findings = [Finding("Book", 0.6)]
     assert send(client).json == {"findings": []}
     assert client.post("/set_threshold", json={"threshold": 0.5}).status_code == 200
@@ -210,7 +248,6 @@ def test_threshold_decides_what_counts(client, detector):
 
 
 def test_threshold_is_changed_only_by_the_student_it_applies_to(web, client, other, detector):
-    client.post("/verify_student", json=ASHA)
     assert web.test_client().post("/set_threshold", json={"threshold": 1}).status_code == 401
     assert other.post("/set_threshold", json={"threshold": 1}).status_code == 200
     assert 'value="1.0"' in other.get("/").text and 'value="0.7"' in client.get("/").text
@@ -221,18 +258,15 @@ def test_threshold_is_changed_only_by_the_student_it_applies_to(web, client, oth
 
 @pytest.mark.parametrize("value", [-0.1, 1.1, "0.5", None, True, float("nan")])
 def test_bad_thresholds_are_refused(client, value):
-    client.post("/verify_student", json=ASHA)
     assert client.post("/set_threshold", json={"threshold": value}).status_code == 400
 
 
 @pytest.mark.parametrize("data", [b"", b"not an image"])
 def test_bad_frames_are_refused(client, data):
-    client.post("/verify_student", json=ASHA)
     assert send(client, data).status_code == 400
 
 
 def test_huge_frames_do_not_reach_the_models(client, detector):
-    client.post("/verify_student", json=ASHA)
     huge = cv2.imencode(".jpg", np.zeros((3000, 4000, 3), np.uint8))[1].tobytes()
     assert send(client, huge).status_code == 400
     assert detector.references == []
@@ -249,7 +283,6 @@ def test_a_50_megapixel_photo_is_read_but_a_larger_image_is_not_decoded(width, h
 
 
 def test_students_see_only_their_own_events(client, other, detector):
-    client.post("/verify_student", json=ASHA)
     detector.findings = [Finding("Book", 0.9)]
     send(client), send(client)
     assert labels(client) == ["Book"] and labels(other) == []
@@ -258,18 +291,20 @@ def test_students_see_only_their_own_events(client, other, detector):
 def test_photo_is_used_for_matching(web, detector, tmp_path):
     photo = tmp_path / "photo.jpg"
     photo.write_bytes(JPEG)
-    add = web.test_cli_runner().invoke
-    assert add(args=["add-student", "S1", "Asha Rao", "asha@example.com", "--photo", str(photo)]).exit_code == 0
-    client = web.test_client()
-    client.post("/verify_student", json=ASHA)
-    send(client)
+    send(sign_in(web, add(web, "S1", "Asha Rao", "--photo", str(photo))))
     assert detector.references[0] is not None
 
 
-def test_add_student_refuses_bad_and_repeated_ids(web, client):
-    add = web.test_cli_runner().invoke
-    assert add(args=["add-student", "../S3", "Eve", "eve@example.com"]).exit_code != 0
-    assert "already registered" in add(args=["add-student", "S1", "Eve", "eve@example.com"]).output
+def test_bad_ids_are_refused(web):
+    assert web.test_cli_runner().invoke(args=["add-student", "../S3", "Eve", "eve@example.com"]).exit_code != 0
+
+
+def test_an_id_cannot_be_given_to_somebody_else(web, code):
+    result = web.test_cli_runner().invoke(args=["add-student", "S1", "Eve", "eve@example.com"])
+    assert result.exit_code != 0 and "Asha Rao" in result.output  # or Asha's findings would carry Eve's name
+    assert try_code(web.test_client(), code).status_code == 200
+    assert add(web, "S1", "asha rao") != code  # the same student again: a new code
+    assert try_code(web.test_client(), code).status_code == 403
 
 
 def test_mail_password_is_sent_only_to_a_checked_server(monkeypatch):
