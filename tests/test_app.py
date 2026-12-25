@@ -282,6 +282,34 @@ def test_tilting_the_head_is_not_looking_away(nose, label, tilt):
     assert head_direction(tilted).label == label
 
 
+def confidence_seen_by_camera(turn, camera=0, tilt=0):
+    """Confidence of looking away for a simple 3D face, in degrees: ``camera`` is its height above the eyes."""
+    face = {"left_eye": [(-50, 0, 0), (-20, 0, -5)], "right_eye": [(20, 0, -5), (50, 0, 0)], "nose_tip": [(0, 55, -32)]}
+    (ct, cc, cr), (st, sc, sr) = np.cos(np.radians([turn, camera, tilt])), np.sin(np.radians([turn, camera, tilt]))
+    turned = np.array([[ct, 0, -st], [0, 1, 0], [st, 0, ct]]) @ [[cr, -sr, 0], [sr, cr, 0], [0, 0, 1]]
+    seen = np.array([[1, 0, 0], [0, cc, -sc], [0, sc, cc]]) @ turned
+    finding = head_direction({part: [tuple((seen @ point)[:2]) for point in points] for part, points in face.items()})
+    return 0.4 if finding.label == "Looking Forward" else finding.confidence  # looking away starts at 0.4
+
+
+@pytest.mark.parametrize("camera", [-20, -15, -10, 0, 10, 15, 20])
+def test_a_turn_counts_whatever_the_camera_height(camera):
+    assert confidence_seen_by_camera(20, camera) < guardian.DEFAULT_THRESHOLD
+    for turn in (32, 36, 40, 44):
+        assert confidence_seen_by_camera(turn, camera) >= guardian.DEFAULT_THRESHOLD, turn
+        assert confidence_seen_by_camera(-turn, camera) >= guardian.DEFAULT_THRESHOLD, -turn
+
+
+def test_a_small_movement_does_not_flip_the_direction():
+    held = [confidence_seen_by_camera(40, camera=20, tilt=tilt) for tilt in np.arange(-10, 10, 0.5)]
+    assert max(abs(np.diff(held))) < 0.25  # half a degree at a time
+
+
+def test_facing_the_camera_is_never_logged_however_the_head_is_tilted():
+    tilted = [confidence_seen_by_camera(0, tilt=tilt) for tilt in range(-35, 36)]
+    assert max(tilted) < guardian.DEFAULT_THRESHOLD
+
+
 @pytest.mark.parametrize("brightness, label", [(0, "Picture too dark"), (10, "Picture too dark"), (128, "No face visible")])
 def test_a_dark_picture_is_not_reported_as_a_missing_student(brightness, label):
     detector = Detector.__new__(Detector)  # without loading the models
