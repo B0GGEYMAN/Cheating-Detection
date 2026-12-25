@@ -22,6 +22,7 @@
       max-width: 800px;
       background-color: #ffffff;
       padding: 20px;
+      box-sizing: border-box;
       border-radius: 10px;
       box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
     }
@@ -56,6 +57,7 @@
 
     video {
       width: 100%;
+      box-sizing: border-box;
       border-radius: 8px;
       border: 1px solid #ccc;
       margin-top: 10px;
@@ -97,6 +99,8 @@
       h1 {
         font-size: 20px;
       }
+
+      .threshold-input { flex-wrap: wrap; }
     }
   </style>
 </head>
@@ -122,7 +126,7 @@
   </form>
 
   <!-- Live Video Stream -->
-  <video id="videoStream" autoplay muted playsinline hidden></video>
+  <video id="videoStream" aria-label="Your camera" autoplay muted playsinline hidden></video>
   <p id="status" role="status"></p>
 
   <!-- Threshold Adjustment -->
@@ -134,7 +138,7 @@
   <p id="thresholdMessage" role="status"></p>
 
   <!-- Event Log -->
-  <div class="log-container" id="eventLog">
+  <div class="log-container" id="eventLog" role="region" aria-label="Event log" tabindex="0">
     <p class="log-entry">Event logs will appear here...</p>
   </div>
 </div>
@@ -148,6 +152,7 @@
   let verifying = false;
 
   function show(id, text, ok) {
+    if (byId(id).textContent === text) return; // screen readers announce every change, even to the same text
     byId(id).textContent = text;
     byId(id).className = ok ? 'ok' : 'error';
   }

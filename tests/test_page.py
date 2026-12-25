@@ -109,3 +109,26 @@ def test_lost_and_silent_server_are_explained_and_recovered_from(page):
     status(page, "All clear")
     page.route("**/analyze_frame", lambda route: None)  # never answers
     status(page, "The last picture was not checked: The server could not be reached.")
+
+
+def test_an_unchanged_status_is_not_announced_again(page, detector):
+    verify(page)
+    status(page, "All clear")
+    page.evaluate(
+        "window.changes = 0; new MutationObserver(() => changes++)"
+        ".observe(document.getElementById('status'), { childList: true })"
+    )
+    assert pictures_sent_in_two_seconds(page, detector) >= 3
+    assert page.evaluate("changes") == 0
+
+
+def test_page_fits_a_small_phone(page):
+    verify(page)
+    status(page, "All clear")
+    assert page.evaluate("document.documentElement.scrollWidth") == 320
+    # The form is as wide as the space inside the white box; nothing may stick out of it.
+    sticking_out = page.evaluate(
+        "() => { const edge = (e) => e.getBoundingClientRect().right, limit = edge(document.forms[0]) + 0.5;"
+        " return [...document.querySelectorAll('.container *')].filter((e) => edge(e) > limit).map((e) => e.id); }"
+    )
+    assert sticking_out == []
