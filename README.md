@@ -18,6 +18,7 @@ Traditional proctoring methods, such as physical invigilation and online human m
 | Cell phone, Book | EfficientDet-D0 trained on COCO |
 | Another person | a second face, or a second person found by EfficientDet |
 | No face visible | face_recognition finds no face |
+| Picture too dark | no face is found and the picture is almost black, as with a covered camera or no light |
 | Face does not match | the face differs from the student's registered photo |
 | Looking Left, Looking Right | position of the nose between the eyes |
 

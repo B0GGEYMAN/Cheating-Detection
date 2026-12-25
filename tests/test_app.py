@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 import app as guardian
-from detector import Finding, head_direction, letterbox
+from detector import Detector, Finding, head_direction, letterbox
 
 JPEG = cv2.imencode(".jpg", np.full((48, 64, 3), 128, np.uint8))[1].tobytes()
 ASHA = {"student_id": "S1", "student_name": "Asha Rao", "student_email": "asha@example.com"}
@@ -260,6 +260,14 @@ def test_tilting_the_head_is_not_looking_away(nose, label, tilt):
     cos, sin = np.cos(np.radians(tilt)), np.sin(np.radians(tilt))
     tilted = {part: [(x * cos - y * sin, x * sin + y * cos) for x, y in points] for part, points in face.items()}
     assert head_direction(tilted).label == label
+
+
+@pytest.mark.parametrize("brightness, label", [(0, "Picture too dark"), (10, "Picture too dark"), (128, "No face visible")])
+def test_a_dark_picture_is_not_reported_as_a_missing_student(brightness, label):
+    detector = Detector.__new__(Detector)  # without loading the models
+    detector.objects = lambda rgb: []
+    detector.face_boxes = lambda rgb: []
+    assert detector.analyse(np.full((48, 64, 3), brightness, np.uint8)) == [Finding(label, 1.0)]
 
 
 def test_letterbox_keeps_the_shape():

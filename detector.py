@@ -19,6 +19,7 @@ MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 STD = np.array([0.229, 0.224, 0.225], np.float32)
 
 SAME_FACE_DISTANCE = 0.6  # the limit face_recognition recommends
+DARK_PICTURE = 25  # average brightness, 0 to 255; a rough choice, not a measured one
 
 
 class Finding(NamedTuple):
@@ -108,7 +109,9 @@ class Detector:
             findings.append(Finding("Another person", extra_person))
 
         if not boxes:
-            findings.append(Finding("No face visible", 1.0))
+            # A covered camera or an unlit room is worth a look, but it does not show that the student left.
+            label = "Picture too dark" if rgb.mean() < DARK_PICTURE else "No face visible"
+            findings.append(Finding(label, 1.0))
         elif len(boxes) == 1:
             direction = head_direction(self._faces.face_landmarks(rgb, boxes)[0])
             if direction.label != "Looking Forward":
