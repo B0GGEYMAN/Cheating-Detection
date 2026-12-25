@@ -76,6 +76,12 @@ def test_verification(client):
         assert client.post("/verify_student", json=wrong).status_code == 403
 
 
+def test_signing_in_returns_the_students_threshold(client):
+    assert client.post("/verify_student", json=ASHA).json["threshold"] == guardian.DEFAULT_THRESHOLD
+    client.post("/set_threshold", json={"threshold": 0.5})
+    assert client.post("/verify_student", json=ASHA).json["threshold"] == 0.5
+
+
 def test_wrong_guesses_do_not_stop_a_signed_in_student_from_restarting(web, client):
     client.post("/verify_student", json=ASHA)
     stranger = web.test_client()

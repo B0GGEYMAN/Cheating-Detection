@@ -186,7 +186,8 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
                 return jsonify(message="These details do not match a registered student."), 403
         session["student_id"] = student_id
         log_event(f"Student {student_id} verified")
-        return jsonify(message=f"Verified. Good luck, {rows[0]['name']}.")
+        threshold = monitors.setdefault(student_id, Monitor()).threshold
+        return jsonify(message=f"Verified. Good luck, {rows[0]['name']}.", threshold=threshold)
 
     @app.post("/set_threshold")
     def set_threshold():

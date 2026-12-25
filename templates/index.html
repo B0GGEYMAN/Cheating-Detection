@@ -183,6 +183,7 @@
         student_email: byId('studentEmail').value,
       }));
       show('verifyMessage', result.message, true);
+      byId('threshold').value = result.threshold;
       fetchEventLogs();
       if (!cameraIsOn()) await startVideo();
     } catch (error) {
