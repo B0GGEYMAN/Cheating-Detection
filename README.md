@@ -66,7 +66,7 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-`tests/test_app.py` uses a stand-in for the models. `tests/test_models.py` runs the real ones on a sample portrait and is skipped if they are not installed.
+`tests/test_app.py` uses a stand-in for the models. `tests/test_page.py` opens the page in Chromium with a fake camera and is skipped without Playwright (`pip install playwright && playwright install chromium`). `tests/test_models.py` runs the real ones on a sample portrait and is skipped if they are not installed.
 
 ## Limits
 
