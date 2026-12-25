@@ -1,4 +1,4 @@
-"""Runs the page in Chromium with a fake camera. Skipped when Playwright is not installed."""
+"""Runs the page in Chromium with a fake camera. Skipped when Playwright or its browser is not installed."""
 
 import threading
 import time
@@ -9,7 +9,8 @@ from werkzeug.serving import make_server
 import app as guardian
 from test_app import ASHA, FakeDetector
 
-sync_playwright = pytest.importorskip("playwright.sync_api").sync_playwright
+pytest.importorskip("playwright")
+from playwright.sync_api import Error, sync_playwright  # noqa: E402
 
 # Waits in the page are 10 times shorter, and the tests can see every camera that was opened.
 SETUP = """
@@ -30,9 +31,14 @@ camera.getUserMedia = async (wanted) => {
 @pytest.fixture(scope="module")
 def browser():
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(
-            args=["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"]
-        )
+        try:
+            browser = playwright.chromium.launch(
+                args=["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"]
+            )
+        except Error as error:
+            if "Executable doesn't exist" not in str(error):
+                raise
+            pytest.skip("Chromium is not installed: run playwright install chromium")
         yield browser
         browser.close()
 
