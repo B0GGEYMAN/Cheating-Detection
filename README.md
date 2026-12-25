@@ -18,6 +18,7 @@ Traditional proctoring methods, such as physical invigilation and online human m
 | Cell phone, Book | EfficientDet-D0 trained on COCO |
 | Another person | a second face, or a second person found by EfficientDet |
 | No face visible | face_recognition finds no face |
+| Picture too dark | no face is found and the picture is almost black, as with a covered camera or no light |
 | Face does not match | the face differs from the student's registered photo |
 | Looking Left, Looking Right | position of the nose between the eyes |
 
@@ -65,13 +66,14 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-`tests/test_app.py` uses a stand-in for the models. `tests/test_models.py` runs the real ones on a sample portrait and is skipped if they are not installed.
+`tests/test_app.py` uses a stand-in for the models. `tests/test_page.py` opens the page in Chromium with a fake camera and is skipped without Playwright (`pip install playwright && playwright install chromium`). `tests/test_models.py` runs the real ones on a sample portrait and is skipped if they are not installed.
 
 ## Limits
 
 - This is a prototype. Its accuracy has not been measured on real exams.
 - A finding is a reason to look at the saved picture, not proof of cheating. Reading, thinking or poor light can trigger one.
-- The threshold can be changed from the student's page, which suits a demo but not a real exam.
+- A student's details are not a password: a classmate who knows all three can sign in as them. Five wrong attempts for one ID in a minute block new sign-ins with it until the minute is over, so someone who keeps guessing can delay a student's first sign-in, a minute at a time. Students who are already signed in are not affected.
+- Students can change their own threshold from the page, which suits a demo but not a real exam. Each change is written to the `logs` table.
 - The student's face must be at least about 80 pixels wide in the 640-pixel picture, so they need to sit fairly close.
 - Head direction is a rough guess and does not track the eyes.
 - A photo held up to the camera can pass the face check.

@@ -8,11 +8,16 @@ import secrets
 import shutil
 import smtplib
 import sqlite3
+import ssl
 import threading
 import time
 from contextlib import closing
 from email.message import EmailMessage
 from pathlib import Path
+
+# A small file can unpack to gigabytes. OpenCV reads this limit when it is imported; 60 million
+# pixels still fits the largest photo of a 50 megapixel phone, 8192 x 6144.
+os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", "60000000")
 
 import click
 import cv2
@@ -20,8 +25,14 @@ import numpy as np
 from flask import Flask, current_app, jsonify, render_template, request, session
 
 DEFAULT_THRESHOLD = 0.7
+MAX_FRAME_PIXELS = 1920 * 1080  # the page sends about 640 x 480; bigger ones hold up the models
 CONFIRM_FRAMES = 2  # a finding must appear in this many frames in a row before it is logged
 REPEAT_AFTER = 30  # seconds before the same finding is logged again
+# Seconds without a frame after which "in a row" starts again. A crowded server can take a minute or more
+# between two pictures of one student; after five minutes it is a new sitting.
+MAX_GAP = 300
+MAX_FAILURES = 5  # wrong sign-ins for one student id
+FAILURE_WINDOW = 60  # seconds in which they are counted
 STUDENT_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")
 
 SCHEMA = """
@@ -36,22 +47,40 @@ CREATE TABLE IF NOT EXISTS detections (
 """
 
 
+def streak_name(finding) -> str:
+    """Both of these labels mean that no face was found, so dim light may switch between them freely."""
+    return "No face visible" if finding.label == "Picture too dark" else finding.label
+
+
 class EventFilter:
     """Turns findings from single frames into events: confirmed first, then not repeated too often."""
 
     def __init__(self):
         self.streaks: dict[str, int] = {}
         self.logged_at: dict[str, float] = {}
+        self.last_frame = -math.inf
 
     def update(self, findings: list, now: float) -> list:
-        self.streaks = {f.label: self.streaks.get(f.label, 0) + 1 for f in findings}
+        if now - self.last_frame > MAX_GAP:
+            self.streaks = {}
+        self.last_frame = now
+        self.streaks = {name: self.streaks.get(name, 0) + 1 for name in map(streak_name, findings)}
         events = [
             f for f in findings
-            if self.streaks[f.label] >= CONFIRM_FRAMES
-            and now - self.logged_at.get(f.label, -math.inf) >= REPEAT_AFTER
+            if self.streaks[streak_name(f)] >= CONFIRM_FRAMES
+            and now - self.logged_at.get(streak_name(f), -math.inf) >= REPEAT_AFTER
         ]
-        self.logged_at.update({f.label: now for f in events})
+        self.logged_at.update({streak_name(f): now for f in events})
         return events
+
+
+class Monitor:
+    """What the server remembers about one student while it runs."""
+
+    def __init__(self):
+        self.threshold = DEFAULT_THRESHOLD
+        self.events = EventFilter()
+        self.checking = threading.Lock()  # held while one of the student's pictures is checked
 
 
 def query(sql: str, args: tuple = ()) -> list[sqlite3.Row]:
@@ -61,12 +90,12 @@ def query(sql: str, args: tuple = ()) -> list[sqlite3.Row]:
         return db.execute(sql, args).fetchall()
 
 
-def timestamp() -> str:
-    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+def timestamp(moment: datetime.datetime) -> str:
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def log_event(event: str) -> None:
-    query("INSERT INTO logs (timestamp, event) VALUES (?, ?)", (timestamp(), event))
+    query("INSERT INTO logs (timestamp, event) VALUES (?, ?)", (timestamp(datetime.datetime.now()), event))
 
 
 def send_email_alert(subject: str, message: str) -> None:
@@ -80,7 +109,7 @@ def send_email_alert(subject: str, message: str) -> None:
     mail.set_content(message)
     try:
         with smtplib.SMTP(host, int(os.environ.get("EMAIL_PORT", "587")), timeout=15) as server:
-            server.starttls()
+            server.starttls(context=ssl.create_default_context())  # checks the certificate
             if user:
                 server.login(user, password)
             server.send_message(mail)
@@ -89,8 +118,11 @@ def send_email_alert(subject: str, message: str) -> None:
 
 
 def read_image(data: bytes) -> np.ndarray | None:
-    """Decode a JPEG or PNG to RGB, or None if it is not an image."""
-    image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if data else None
+    """Decode a JPEG or PNG to RGB, or None if it is not an image or is far too large."""
+    try:
+        image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if data else None
+    except cv2.error:
+        return None
     return None if image is None else cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
 
@@ -114,8 +146,11 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
     with closing(sqlite3.connect(app.config["DATA_DIR"] / "proctoring.db")) as db, db:
         db.executescript(SCHEMA)
 
-    lock = threading.Lock()  # guards everything in ``state`` and the models
-    state = {"detector": detector, "threshold": DEFAULT_THRESHOLD, "faces": {}, "filters": {}}
+    lock = threading.Lock()  # guards ``state``: the models check one picture at a time
+    state = {"detector": detector, "faces": {}}
+    monitors: dict[str, Monitor] = {}  # by student id
+    sign_in_lock = threading.Lock()  # guards ``failures``
+    failures: list[tuple[str, float]] = []  # student id and time of recent wrong sign-ins
 
     def reference_face(student_id: str):
         """The registered face, or None when no photo was added."""
@@ -127,53 +162,76 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
 
     @app.get("/")
     def index():
-        return render_template("index.html", threshold=state["threshold"])
+        monitor = monitors.get(session.get("student_id"))
+        return render_template("index.html", threshold=monitor.threshold if monitor else DEFAULT_THRESHOLD)
 
     @app.post("/verify_student")
     def verify_student():
         data = request.get_json(silent=True)
         data = data if isinstance(data, dict) else {}
-        given = [str(data.get(key, "")).strip() for key in ("student_id", "student_name", "student_email")]
-        rows = query("SELECT * FROM students WHERE id = ?", (given[0],))
-        if not rows or [v.casefold() for v in given[1:]] != [rows[0][k].casefold() for k in ("name", "email")]:
-            log_event("Failed student verification")
-            return jsonify(message="These details do not match a registered student."), 403
-        session["student_id"] = given[0]
-        with lock:
-            state["filters"][given[0]] = EventFilter()
-        log_event(f"Student {given[0]} verified")
-        return jsonify(message=f"Verified. Good luck, {rows[0]['name']}.")
+        student_id, *given = (str(data.get(key, "")).strip() for key in ("student_id", "student_name", "student_email"))
+        if not STUDENT_ID.fullmatch(student_id):
+            student_id = ""  # never registered
+        now = time.monotonic()
+        with sign_in_lock:
+            failures[:] = [(who, when) for who, when in failures if now - when < FAILURE_WINDOW]
+            tries = sum(who == student_id for who, _ in failures)
+            # A student who is already signed in may always restart a dropped camera.
+            if tries >= MAX_FAILURES and session.get("student_id") != student_id:
+                return jsonify(message="Too many wrong attempts. Wait a minute, then try again."), 429
+            rows = query("SELECT * FROM students WHERE id = ?", (student_id,))
+            if not rows or [v.casefold() for v in given] != [rows[0][k].casefold() for k in ("name", "email")]:
+                failures.append((student_id, now))
+                log_event("Failed student verification")
+                return jsonify(message="These details do not match a registered student."), 403
+        session["student_id"] = student_id
+        log_event(f"Student {student_id} verified")
+        threshold = monitors.setdefault(student_id, Monitor()).threshold
+        return jsonify(message=f"Verified. Good luck, {rows[0]['name']}.", threshold=threshold)
 
     @app.post("/set_threshold")
     def set_threshold():
+        """Change the threshold for the verified student only."""
+        student_id = session.get("student_id")
+        if not student_id:
+            return jsonify(message="Verify the student first."), 401
         data = request.get_json(silent=True)
         value = data.get("threshold") if isinstance(data, dict) else None
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
             return jsonify(message="The threshold must be a number between 0 and 1."), 400
-        with lock:
-            state["threshold"] = float(value)
-        log_event(f"Threshold set to {value}")
+        monitors.setdefault(student_id, Monitor()).threshold = float(value)
+        log_event(f"Student {student_id} set the threshold to {value}")
         return jsonify(message=f"Threshold set to {value}.")
 
     @app.post("/analyze_frame")
     def analyze_frame():
         """Check one JPEG frame sent by the page."""
+        taken = datetime.datetime.now()  # before waiting for the models
         student_id = session.get("student_id")
         if not student_id:
             return jsonify(message="Verify the student first."), 401
-        image = read_image(request.get_data())
-        if image is None:
-            return jsonify(message="That is not an image."), 400
-
-        with lock:
-            if state["detector"] is None:
-                state["detector"] = load_detector()
-            findings = state["detector"].analyse(image, reference_face(student_id))
-            findings = [f for f in findings if f.confidence >= state["threshold"]]
-            events = state["filters"].setdefault(student_id, EventFilter()).update(findings, time.monotonic())
+        data = request.get_data()  # before taking the lock, so a stalled upload cannot hold it
+        monitor = monitors.setdefault(student_id, Monitor())
+        # Refused, not queued: otherwise one student's pictures could pile up and delay everyone's.
+        if not monitor.checking.acquire(blocking=False):
+            return jsonify(message="Your last picture is still being checked."), 429
+        try:
+            image = read_image(data)
+            if image is None:
+                return jsonify(message="That is not an image."), 400
+            if image.shape[0] * image.shape[1] > MAX_FRAME_PIXELS:
+                return jsonify(message="That picture is too large."), 400
+            with lock:
+                if state["detector"] is None:
+                    state["detector"] = load_detector()
+                findings = state["detector"].analyse(image, reference_face(student_id))
+            findings = [f for f in findings if f.confidence >= monitor.threshold]
+            events = monitor.events.update(findings, time.monotonic())
+        finally:
+            monitor.checking.release()
 
         if events:
-            name = f"{student_id}-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}.jpg"
+            name = f"{student_id}-{taken:%Y%m%d-%H%M%S-%f}.jpg"
             (app.config["DATA_DIR"] / "frames" / name).write_bytes(
                 cv2.imencode(".jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR))[1].tobytes()
             )
@@ -181,12 +239,12 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
                 query(
                     "INSERT INTO detections (timestamp, student_id, frame_path, label, confidence)"
                     " VALUES (?, ?, ?, ?, ?)",
-                    (timestamp(), student_id, name, event.label, round(event.confidence, 2)),
+                    (timestamp(taken), student_id, name, event.label, round(event.confidence, 2)),
                 )
             summary = ", ".join(f"{e.label} ({e.confidence:.2f})" for e in events)
             threading.Thread(
                 target=send_email_alert,
-                args=(f"AI Guardian: check student {student_id}", f"{timestamp()}: {summary}\nFrame: {name}"),
+                args=(f"AI Guardian: check student {student_id}", f"{timestamp(taken)}: {summary}\nFrame: {name}"),
                 daemon=True,
             ).start()
         return jsonify(findings=[f._asdict() for f in findings])
@@ -214,7 +272,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         if photo:
             image = read_image(Path(photo).read_bytes())
             if image is None:
-                raise click.BadParameter("not a readable image", param_hint="--photo")
+                raise click.BadParameter("not a readable image of at most 60 megapixels", param_hint="--photo")
             try:
                 (detector or load_detector()).encode_face(image)
             except ValueError as error:

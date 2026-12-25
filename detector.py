@@ -19,6 +19,10 @@ MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 STD = np.array([0.229, 0.224, 0.225], np.float32)
 
 SAME_FACE_DISTANCE = 0.6  # the limit face_recognition recommends
+# Slope of the line between the eyes, 15 and 24 degrees. A turned head also slopes it when the camera is above or
+# below the eyes, so small slopes are ignored; the change between the two is gradual so the label does not flicker.
+LEVEL, TILTED = 0.27, 0.45
+DARK_PICTURE = 25  # average brightness, 0 to 255; a rough choice, not a measured one
 
 
 class Finding(NamedTuple):
@@ -39,14 +43,17 @@ def head_direction(landmarks: dict) -> Finding:
     """Judge from where the nose sits between the eyes, with left and right as the student sees them.
 
     Centred means facing the camera. The confidence grows with the turn and reaches 1 when the
-    nose is halfway to the outer corner of an eye.
+    nose is halfway to the outer corner of an eye. When the head is tilted to a shoulder, the
+    position is measured along the line between the eyes, so that the tilt does not count as turning.
     """
-    image_left = min(x for x, _ in landmarks["left_eye"])
-    image_right = max(x for x, _ in landmarks["right_eye"])
-    if image_right <= image_left:
+    image_left = np.array(min(landmarks["left_eye"]), float)
+    image_right = np.array(max(landmarks["right_eye"]), float)
+    if image_right[0] <= image_left[0]:
         return Finding("Looking Forward", 1.0)
-    nose = np.mean([x for x, _ in landmarks["nose_tip"]])
-    offset = (nose - image_left) / (image_right - image_left) - 0.5
+    eye_line = image_right - image_left
+    eye_line[1] *= np.clip((abs(eye_line[1]) / eye_line[0] - LEVEL) / (TILTED - LEVEL), 0, 1)
+    nose = np.mean(landmarks["nose_tip"], axis=0)
+    offset = np.dot(nose - (image_left + image_right) / 2, eye_line) / np.dot(eye_line, eye_line)
     if abs(offset) < 0.1:
         return Finding("Looking Forward", 1.0)
     # The camera image is not mirrored, so the student's left is on the right of the picture.
@@ -106,7 +113,9 @@ class Detector:
             findings.append(Finding("Another person", extra_person))
 
         if not boxes:
-            findings.append(Finding("No face visible", 1.0))
+            # A covered camera or an unlit room is worth a look, but it does not show that the student left.
+            label = "Picture too dark" if rgb.mean() < DARK_PICTURE else "No face visible"
+            findings.append(Finding(label, 1.0))
         elif len(boxes) == 1:
             direction = head_direction(self._faces.face_landmarks(rgb, boxes)[0])
             if direction.label != "Looking Forward":

@@ -22,6 +22,7 @@
       max-width: 800px;
       background-color: #ffffff;
       padding: 20px;
+      box-sizing: border-box;
       border-radius: 10px;
       box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
     }
@@ -56,6 +57,7 @@
 
     video {
       width: 100%;
+      box-sizing: border-box;
       border-radius: 8px;
       border: 1px solid #ccc;
       margin-top: 10px;
@@ -97,6 +99,8 @@
       h1 {
         font-size: 20px;
       }
+
+      .threshold-input { flex-wrap: wrap; }
     }
   </style>
 </head>
@@ -122,7 +126,7 @@
   </form>
 
   <!-- Live Video Stream -->
-  <video id="videoStream" autoplay muted playsinline hidden></video>
+  <video id="videoStream" aria-label="Your camera" autoplay muted playsinline hidden></video>
   <p id="status" role="status"></p>
 
   <!-- Threshold Adjustment -->
@@ -134,24 +138,33 @@
   <p id="thresholdMessage" role="status"></p>
 
   <!-- Event Log -->
-  <div class="log-container" id="eventLog">
+  <div class="log-container" id="eventLog" role="region" aria-label="Event log" tabindex="0">
     <p class="log-entry">Event logs will appear here...</p>
   </div>
 </div>
 
 <script>
   const FRAME_INTERVAL = 2000;
+  const ANSWER_TIMEOUT = 60000;
   const byId = (id) => document.getElementById(id);
   const video = byId('videoStream');
-  let running = false;
+  const cameraIsOn = () => video.srcObject?.getVideoTracks()[0].readyState === 'live';
+  let verifying = false;
 
   function show(id, text, ok) {
+    if (byId(id).textContent === text) return; // screen readers announce every change, even to the same text
     byId(id).textContent = text;
     byId(id).className = ok ? 'ok' : 'error';
   }
 
   async function post(url, body, type = 'application/json') {
-    const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': type }, body });
+    let response;
+    try {
+      const signal = AbortSignal.timeout?.(ANSWER_TIMEOUT); // older browsers go without the limit
+      response = await fetch(url, { method: 'POST', headers: { 'Content-Type': type }, body, signal });
+    } catch {
+      throw new Error('The server could not be reached.');
+    }
     const result = await response.json().catch(() => ({ message: 'The server had a problem. Check its log.' }));
     if (!response.ok) throw new Error(result.message);
     return result;
@@ -160,6 +173,9 @@
   // Verify student details, then start the camera
   byId('studentForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (verifying) return; // a second click would start a second camera
+    verifying = true;
+    show('verifyMessage', 'Checking your details.', true);
     try {
       const result = await post('/verify_student', JSON.stringify({
         student_id: byId('studentId').value,
@@ -167,51 +183,54 @@
         student_email: byId('studentEmail').value,
       }));
       show('verifyMessage', result.message, true);
+      byId('threshold').value = result.threshold;
+      fetchEventLogs();
+      if (!cameraIsOn()) await startVideo();
     } catch (error) {
       show('verifyMessage', error.message, false);
-      return;
     }
-    fetchEventLogs();
-    if (!running) startVideo();
+    verifying = false;
   });
 
   // Start video stream
   async function startVideo() {
+    show('status', 'Allow the camera when your browser asks. If nothing happens, reload the page and verify again.', true);
     try {
       video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
       video.hidden = false;
       await video.play();
     } catch (error) {
+      video.srcObject?.getTracks().forEach((track) => track.stop());
       show('status', 'The camera could not start. Allow access to it, then verify again.', false);
       return;
     }
-    running = true;
-    video.srcObject.getVideoTracks()[0].addEventListener('ended', () => {
-      running = false;
+    const track = video.srcObject.getVideoTracks()[0];
+    track.addEventListener('ended', () => {
       show('status', 'The camera stopped. Verify again to restart it.', false);
     });
     show('status', 'Checking the first picture. This can take a while.', true);
-    checkFrame();
+    checkFrames(track);
   }
 
-  // Send one picture, wait for the answer, then schedule the next
-  async function checkFrame() {
-    if (!running) return;
-    try {
-      const canvas = document.createElement('canvas');
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-      canvas.getContext('2d').drawImage(video, 0, 0);
-      const picture = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85));
-      const { findings } = await post('/analyze_frame', picture, 'image/jpeg');
-      if (running) {
-        show('status', findings.length ? findings.map((f) => f.label).join(', ') : 'All clear', !findings.length);
+  // Send one picture, wait for the answer, pause, and repeat until this camera stops
+  async function checkFrames(track) {
+    while (track.readyState === 'live') {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        canvas.getContext('2d').drawImage(video, 0, 0);
+        const picture = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85));
+        const { findings } = await post('/analyze_frame', picture, 'image/jpeg');
+        if (track.readyState === 'live') {
+          show('status', findings.length ? findings.map((f) => f.label).join(', ') : 'All clear', !findings.length);
+        }
+        if (findings.length) fetchEventLogs();
+      } catch (error) {
+        if (track.readyState === 'live') show('status', `The last picture was not checked: ${error.message}`, false);
       }
-      if (findings.length) await fetchEventLogs();
-    } catch (error) {
-      if (running) show('status', `The last picture was not checked: ${error.message}`, false);
+      await new Promise((resolve) => setTimeout(resolve, FRAME_INTERVAL));
     }
-    setTimeout(checkFrame, FRAME_INTERVAL);
   }
 
   // Set cheating threshold
@@ -226,8 +245,8 @@
 
   // Fetch and display event logs
   async function fetchEventLogs() {
-    const response = await fetch('/detections');
-    if (!response.ok) return;
+    const response = await fetch('/detections').catch(() => null);
+    if (!response?.ok) return;
     const logs = await response.json();
     const entries = logs.map((log) => {
       const entry = document.createElement('div');
