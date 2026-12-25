@@ -83,7 +83,7 @@ Set these as environment variables.
 
 - Before the camera starts, the page says what is recorded, who sees it, for how long, that the software makes mistakes and whom to ask for another arrangement. The student has to tick a box to go on.
 - A registered photo is saved as a new file, so the place and other details that a phone writes into a photo are not kept. A photo from an older version still has them until you add it again with `flask add-student`, which also makes a new code.
-- Data older than `KEEP_DAYS` is deleted each time the server or a `flask` command starts, together with the reports that may show it. **Set the same `KEEP_DAYS` in every terminal:** a command that runs without it deletes everything older than 30 days. Registrations and photos stay until `flask remove-student`.
+- Data older than `KEEP_DAYS` is deleted each time you start the server with `python app.py`, together with the reports that may show it. The `flask` commands never do this. **To keep data longer than 30 days, set `KEEP_DAYS` before every start.** Registrations and photos stay until `flask remove-student`.
 - Copies of a report that you moved out of `dataset/` or gave away are yours to delete.
 - On Linux and macOS only your own account can open `dataset/`. On Windows the program cannot set this, so keep the folder in your user folder, which other accounts normally cannot open.
 

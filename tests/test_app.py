@@ -571,7 +571,7 @@ def everything_in(folder):
     return b"\n".join(str(file).encode() + file.read_bytes() for file in folder.rglob("*") if file.is_file())
 
 
-def test_old_data_is_deleted_at_the_start(tmp_path, detector, clock, monkeypatch):
+def test_old_data_is_deleted_when_the_server_starts(tmp_path, detector, clock, monkeypatch):
     web = guardian.create_app(tmp_path, detector)
     code = add(web)
     detector.findings = [Finding("Book", 0.9)]
@@ -581,14 +581,17 @@ def test_old_data_is_deleted_at_the_start(tmp_path, detector, clock, monkeypatch
     page = sign_in(web, code)
     send(page, picture(1)), send(page, picture(2))
     report(web, tmp_path), report(web, tmp_path, "S1")
-    guardian.create_app(tmp_path, detector)
+    guardian.delete_old_data(guardian.create_app(tmp_path, detector))
     assert len(list((tmp_path / "frames").iterdir())) == 2 and (tmp_path / "report.html").exists()  # nothing is old yet
     clock.wait(11 * 86400)
     monkeypatch.setenv("KEEP_DAYS", "40")
-    guardian.create_app(tmp_path, detector)
+    guardian.delete_old_data(guardian.create_app(tmp_path, detector))
     assert len(list((tmp_path / "frames").iterdir())) == 2
     monkeypatch.setenv("KEEP_DAYS", "30")
     web = guardian.create_app(tmp_path, detector)
+    report(web, tmp_path)  # a command only reads; another terminal may not know the server's KEEP_DAYS
+    assert len(list((tmp_path / "frames").iterdir())) == 2
+    guardian.delete_old_data(web)
     assert [frame.name[:11] for frame in (tmp_path / "frames").iterdir()] == ["S1-20260122"]
     for table in ("detections", "logs"):
         assert [when[:10] for (when,) in rows(web, f"SELECT timestamp FROM {table}")] == ["2026-01-22"]

@@ -142,6 +142,13 @@ def delete_data(data_dir: Path, value: str, detections: str, **others: str) -> N
                 page.unlink()
 
 
+def delete_old_data(app: Flask) -> None:
+    """Called when the server starts, and not by the commands: they may run in a terminal without its KEEP_DAYS."""
+    oldest = timestamp(datetime.datetime.now() - datetime.timedelta(days=app.config["KEEP_DAYS"]))
+    seen = "datetime(time, 'unixepoch', 'localtime') < ?"
+    delete_data(app.config["DATA_DIR"], oldest, detections="timestamp < ?", logs="timestamp < ?", pictures=seen)
+
+
 def sign_ins(student_id: str, limit: int = -1) -> list[int]:
     """The numbers of the student's sign-ins, newest first. Each sign-in is one row in ``logs``."""
     event = f"Student {student_id} verified"
@@ -194,6 +201,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         key_file.write_text(secrets.token_hex(32))
     app.config.update(
         DATA_DIR=data_dir,
+        KEEP_DAYS=keep_days,
         SECRET_KEY=os.environ.get("SECRET_KEY") or key_file.read_text(),
         SESSION_COOKIE_SAMESITE="Lax",
         MAX_CONTENT_LENGTH=2 * 1024 * 1024,
@@ -202,9 +210,6 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         db.executescript(SCHEMA)
         if "code" not in [column[1] for column in db.execute("PRAGMA table_info(students)")]:
             db.execute("ALTER TABLE students ADD COLUMN code TEXT NOT NULL DEFAULT ''")  # matches no code
-    oldest = timestamp(datetime.datetime.now() - datetime.timedelta(days=keep_days))
-    seen = "datetime(time, 'unixepoch', 'localtime') < ?"
-    delete_data(data_dir, oldest, detections="timestamp < ?", logs="timestamp < ?", pictures=seen)
 
     lock = threading.Lock()  # guards ``state``: the models check one picture at a time
     state = {"detector": detector, "faces": {}}  # faces by student id and time of the photo
@@ -391,4 +396,6 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
 
 if __name__ == "__main__":
     print("Loading the models. The first run downloads the EfficientDet weights.")
-    create_app(detector=Detector()).run(host="127.0.0.1", port=5000)
+    server = create_app(detector=Detector())
+    delete_old_data(server)
+    server.run(host="127.0.0.1", port=5000)
