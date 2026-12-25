@@ -63,22 +63,6 @@
       margin-top: 10px;
     }
 
-    .log-container {
-      max-height: 150px;
-      overflow-y: auto;
-      background-color: #f9f9f9;
-      padding: 10px;
-      border: 1px solid #ddd;
-      border-radius: 5px;
-      margin-top: 20px;
-    }
-
-    .log-entry {
-      padding: 5px;
-      border-bottom: 1px solid #eee;
-      font-size: 14px;
-    }
-
     .notice { font-size: 14px; color: #444; }
     .error { color: #b71c1c; }
     .ok { color: #2e7d32; }
@@ -114,16 +98,15 @@
   <!-- Live Video Stream -->
   <video id="videoStream" aria-label="Your camera" autoplay muted playsinline hidden></video>
   <p id="status" role="status"></p>
-
-  <!-- Event Log -->
-  <div class="log-container" id="eventLog" role="region" aria-label="Event log" tabindex="0">
-    <p class="log-entry">Event logs will appear here...</p>
-  </div>
 </div>
 
 <script>
   const FRAME_INTERVAL = 2000;
   const ANSWER_TIMEOUT = 60000;
+  const ADVICE = {
+    'No face visible': 'Your face is not visible. Sit in front of the camera.',
+    'Picture too dark': 'The picture is too dark. Turn on a light or uncover the camera.',
+  };
   const byId = (id) => document.getElementById(id);
   const video = byId('videoStream');
   const cameraIsOn = () => video.srcObject?.getVideoTracks()[0].readyState === 'live';
@@ -160,7 +143,6 @@
         access_code: byId('accessCode').value,
       }));
       show('verifyMessage', result.message, true);
-      fetchEventLogs();
       if (!cameraIsOn()) await startVideo();
     } catch (error) {
       show('verifyMessage', error.message, false);
@@ -197,31 +179,15 @@
         canvas.height = video.videoHeight;
         canvas.getContext('2d').drawImage(video, 0, 0);
         const picture = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85));
-        const { findings } = await post('/analyze_frame', picture, 'image/jpeg');
+        const { problem } = await post('/analyze_frame', picture, 'image/jpeg');
         if (track.readyState === 'live') {
-          show('status', findings.length ? findings.map((f) => f.label).join(', ') : 'All clear', !findings.length);
+          show('status', ADVICE[problem] ?? 'Your camera is working.', !problem);
         }
-        if (findings.length) fetchEventLogs();
       } catch (error) {
         if (track.readyState === 'live') show('status', `The last picture was not checked: ${error.message}`, false);
       }
       await new Promise((resolve) => setTimeout(resolve, FRAME_INTERVAL));
     }
-  }
-
-  // Fetch and display event logs
-  async function fetchEventLogs() {
-    const response = await fetch('/detections').catch(() => null);
-    if (!response?.ok) return;
-    const logs = await response.json();
-    const entries = logs.map((log) => {
-      const entry = document.createElement('div');
-      entry.className = 'log-entry';
-      entry.textContent = `${log.timestamp}: ${log.label} - Confidence: ${log.confidence}`;
-      return entry;
-    });
-    if (!entries.length) entries.push('No events yet.');
-    byId('eventLog').replaceChildren(...entries);
   }
 </script>
 </body>

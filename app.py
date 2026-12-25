@@ -247,18 +247,8 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
                 args=(f"AI Guardian: check student {student_id}", f"{timestamp(taken)}: {summary}\nFrame: {name}"),
                 daemon=True,
             ).start()
-        return jsonify(findings=[f._asdict() for f in findings])
-
-    @app.get("/detections")
-    def detections():
-        """The verified student's latest events, newest first."""
-        if "student_id" not in session:
-            return jsonify(message="Verify the student first."), 401
-        rows = query(
-            "SELECT timestamp, label, confidence FROM detections WHERE student_id = ? ORDER BY id DESC LIMIT 50",
-            (session["student_id"],),
-        )
-        return jsonify([dict(row) for row in rows])
+        # Only what an honest student can correct. The rest would tell a cheater what the camera does not notice.
+        return jsonify(problem=next((f.label for f in findings if streak_name(f) == "No face visible"), None))
 
     @app.cli.command("add-student")
     @click.argument("student_id")

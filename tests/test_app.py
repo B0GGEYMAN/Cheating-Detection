@@ -82,8 +82,14 @@ def send(client, data=JPEG):
     return client.post("/analyze_frame", data=data, content_type="image/jpeg")
 
 
-def labels(client):
-    return [row["label"] for row in client.get("/detections").json]
+def rows(web, sql):
+    """What the server stored."""
+    with web.app_context():
+        return [tuple(row) for row in guardian.query(sql)]
+
+
+def labels(web, student_id="S1"):
+    return [label for label, who in rows(web, "SELECT label, student_id FROM detections ORDER BY id") if who == student_id]
 
 
 def test_page_loads(client):
@@ -144,26 +150,35 @@ def test_strange_student_ids_and_codes_are_refused(web, code, strange):
     assert try_code(web.test_client(), strange).status_code == 403
 
 
-def test_frames_and_events_need_a_verified_student(web):
+def test_frames_need_a_verified_student(web):
     assert send(web.test_client()).status_code == 401
-    assert web.test_client().get("/detections").status_code == 401
 
 
-def test_event_is_confirmed_logged_once_and_saved(client, detector, tmp_path):
+@pytest.mark.parametrize("problem", ["No face visible", "Picture too dark", None])
+def test_the_student_is_told_only_what_they_can_correct(client, detector, problem):
+    detector.findings = [Finding("Cell phone", 0.9), Finding("Another person", 1.0)]
+    if problem:
+        detector.findings.append(Finding(problem, 1.0))
+    for _ in range(3):
+        assert send(client).json == {"problem": problem}
+    assert client.get("/detections").status_code == 404
+
+
+def test_event_is_confirmed_logged_once_and_saved(web, client, detector, tmp_path):
     detector.findings = [Finding("Cell phone", 0.9)]
-    assert send(client).json == {"findings": [{"label": "Cell phone", "confidence": 0.9}]}
-    assert labels(client) == []  # one frame is not enough
+    send(client)
+    assert labels(web) == []  # one frame is not enough
     send(client), send(client)
-    assert labels(client) == ["Cell phone"]
+    assert labels(web) == ["Cell phone"]
     assert len(list((tmp_path / "frames").iterdir())) == 1
 
 
-def test_verifying_again_does_not_reset_what_was_seen(client, code, detector):
+def test_verifying_again_does_not_reset_what_was_seen(web, client, code, detector):
     detector.findings = [Finding("Cell phone", 0.9)]
     for _ in range(6):
         try_code(client, code)
         send(client)
-    assert labels(client) == ["Cell phone"]
+    assert labels(web) == ["Cell phone"]
 
 
 def test_a_student_has_one_picture_checked_at_a_time(web, client, code, detector):
@@ -214,7 +229,7 @@ def test_the_next_picture_is_checked_after_a_failed_one(client, detector):
     assert send(client).status_code == 200
 
 
-def test_event_time_is_when_the_picture_arrived(client, detector, tmp_path, monkeypatch):
+def test_event_time_is_when_the_picture_arrived(web, client, detector, tmp_path, monkeypatch):
     clock = [guardian.datetime.datetime(2026, 1, 2, 9, 59, 58)]
 
     class Clock(guardian.datetime.datetime):
@@ -229,15 +244,15 @@ def test_event_time_is_when_the_picture_arrived(client, detector, tmp_path, monk
     monkeypatch.setattr(guardian.datetime, "datetime", Clock)
     detector.analyse = slow_analyse
     send(client), send(client)
-    assert client.get("/detections").json[0]["timestamp"] == "2026-01-02 10:00:03"
+    assert rows(web, "SELECT timestamp FROM detections") == [("2026-01-02 10:00:03",)]
     assert [frame.name for frame in (tmp_path / "frames").iterdir()] == ["S1-20260102-100003-000000.jpg"]
 
 
-def test_a_student_cannot_hide_a_phone_by_raising_the_threshold(client, detector):
+def test_a_student_cannot_hide_a_phone_by_raising_the_threshold(web, client, detector):
     client.post("/set_threshold", json={"threshold": 1})
     detector.findings = [Finding("Cell phone", 0.98)]
     send(client), send(client)
-    assert labels(client) == ["Cell phone"]
+    assert labels(web) == ["Cell phone"]
 
 
 def test_the_examiner_sets_the_threshold(tmp_path, detector, monkeypatch):
@@ -247,7 +262,7 @@ def test_the_examiner_sets_the_threshold(tmp_path, detector, monkeypatch):
         web = guardian.create_app(tmp_path / f"at{threshold}", detector)
         client = sign_in(web, add(web))
         send(client), send(client)
-        assert labels(client) == logged
+        assert labels(web) == logged
 
 
 @pytest.mark.parametrize("value", ["-0.1", "1.1", "0,5", "nan", "high"])
@@ -278,10 +293,10 @@ def test_a_50_megapixel_photo_is_read_but_a_larger_image_is_not_decoded(width, h
     assert run.stdout.decode().strip() == str(read), run.stderr.decode()
 
 
-def test_students_see_only_their_own_events(client, other, detector):
+def test_events_belong_to_the_student_who_sent_the_picture(web, client, other, detector):
     detector.findings = [Finding("Book", 0.9)]
     send(client), send(client)
-    assert labels(client) == ["Book"] and labels(other) == []
+    assert labels(web) == ["Book"] and labels(web, "S2") == []
 
 
 def test_photo_is_used_for_matching(web, detector, tmp_path):
