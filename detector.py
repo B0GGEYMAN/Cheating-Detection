@@ -74,12 +74,20 @@ class Detector:
             found = self._model(batch)[0].numpy()  # x1, y1, x2, y2, score, class
         return [(int(row[5]), float(row[4])) for row in found]
 
+    def face_boxes(self, rgb: np.ndarray) -> list[tuple]:
+        """Faces at least about 80 pixels wide, the size of someone sitting at a webcam.
+
+        The library normally enlarges the picture to find smaller ones, but that also turns up
+        faces that are not there. People further back are left to EfficientDet.
+        """
+        return self._faces.face_locations(rgb, number_of_times_to_upsample=0)
+
     def encode_face(self, rgb: np.ndarray) -> np.ndarray:
         """Encoding of the single face in a reference photo."""
-        encodings = self._faces.face_encodings(rgb)
-        if len(encodings) != 1:
-            raise ValueError(f"the photo must show exactly one face, found {len(encodings)}")
-        return encodings[0]
+        boxes = self.face_boxes(rgb)
+        if len(boxes) != 1:
+            raise ValueError(f"the photo must show exactly one face, found {len(boxes)}")
+        return self._faces.face_encodings(rgb, boxes)[0]
 
     def analyse(self, rgb: np.ndarray, reference: np.ndarray | None = None) -> list[Finding]:
         """Everything suspicious in a frame. ``reference`` is the registered student's face."""
@@ -92,7 +100,7 @@ class Detector:
 
         # The second-best person is how sure we are that someone else is there.
         people = sorted((score for found, score in objects if found == PERSON), reverse=True)
-        boxes = self._faces.face_locations(rgb)
+        boxes = self.face_boxes(rgb)
         extra_person = 1.0 if len(boxes) > 1 else people[1] if len(people) > 1 else 0.0
         if extra_person:
             findings.append(Finding("Another person", extra_person))
