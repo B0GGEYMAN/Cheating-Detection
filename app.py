@@ -1,0 +1,235 @@
+"""AI Guardian: a small web app that watches a webcam during an online exam."""
+
+import datetime
+import math
+import os
+import re
+import secrets
+import shutil
+import smtplib
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from email.message import EmailMessage
+from pathlib import Path
+
+import click
+import cv2
+import numpy as np
+from flask import Flask, current_app, jsonify, render_template, request, session
+
+DEFAULT_THRESHOLD = 0.7
+CONFIRM_FRAMES = 2  # a finding must appear in this many frames in a row before it is logged
+REPEAT_AFTER = 30  # seconds before the same finding is logged again
+STUDENT_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS students (id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, event TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS detections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, student_id TEXT NOT NULL,
+    frame_path TEXT NOT NULL, label TEXT NOT NULL, confidence REAL NOT NULL
+);
+"""
+
+
+class EventFilter:
+    """Turns findings from single frames into events: confirmed first, then not repeated too often."""
+
+    def __init__(self):
+        self.streaks: dict[str, int] = {}
+        self.logged_at: dict[str, float] = {}
+
+    def update(self, findings: list, now: float) -> list:
+        self.streaks = {f.label: self.streaks.get(f.label, 0) + 1 for f in findings}
+        events = [
+            f for f in findings
+            if self.streaks[f.label] >= CONFIRM_FRAMES
+            and now - self.logged_at.get(f.label, -math.inf) >= REPEAT_AFTER
+        ]
+        self.logged_at.update({f.label: now for f in events})
+        return events
+
+
+def query(sql: str, args: tuple = ()) -> list[sqlite3.Row]:
+    """Run one statement and commit it."""
+    with closing(sqlite3.connect(current_app.config["DATA_DIR"] / "proctoring.db")) as db, db:
+        db.row_factory = sqlite3.Row
+        return db.execute(sql, args).fetchall()
+
+
+def timestamp() -> str:
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def log_event(event: str) -> None:
+    query("INSERT INTO logs (timestamp, event) VALUES (?, ?)", (timestamp(), event))
+
+
+def send_email_alert(subject: str, message: str) -> None:
+    """Email the examiner. Does nothing unless EMAIL_HOST and ADMIN_EMAIL are set."""
+    host, admin = os.environ.get("EMAIL_HOST"), os.environ.get("ADMIN_EMAIL")
+    if not host or not admin:
+        return
+    user, password = os.environ.get("EMAIL_USER", ""), os.environ.get("EMAIL_PASSWORD", "")
+    mail = EmailMessage()
+    mail["Subject"], mail["From"], mail["To"] = subject, user or admin, admin
+    mail.set_content(message)
+    try:
+        with smtplib.SMTP(host, int(os.environ.get("EMAIL_PORT", "587")), timeout=15) as server:
+            server.starttls()
+            if user:
+                server.login(user, password)
+            server.send_message(mail)
+    except (OSError, smtplib.SMTPException) as error:
+        print(f"Could not send the email alert: {error}")
+
+
+def read_image(data: bytes) -> np.ndarray | None:
+    """Decode a JPEG or PNG to RGB, or None if it is not an image."""
+    image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if data else None
+    return None if image is None else cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+
+
+def load_detector():
+    from detector import Detector
+
+    return Detector()
+
+
+def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
+    """Build the app. Tests pass their own ``detector``; otherwise the models load on first use."""
+    app = Flask(__name__)
+    app.config.update(
+        DATA_DIR=Path(data_dir),
+        SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_hex(32),
+        SESSION_COOKIE_SAMESITE="Lax",
+        MAX_CONTENT_LENGTH=2 * 1024 * 1024,
+    )
+    for folder in ("faces", "frames"):
+        (app.config["DATA_DIR"] / folder).mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(app.config["DATA_DIR"] / "proctoring.db")) as db, db:
+        db.executescript(SCHEMA)
+
+    lock = threading.Lock()  # guards everything in ``state`` and the models
+    state = {"detector": detector, "threshold": DEFAULT_THRESHOLD, "faces": {}, "filters": {}}
+
+    def reference_face(student_id: str):
+        """The registered face, or None when no photo was added."""
+        if student_id not in state["faces"]:
+            photo = app.config["DATA_DIR"] / "faces" / student_id
+            image = read_image(photo.read_bytes()) if photo.exists() else None
+            state["faces"][student_id] = None if image is None else state["detector"].encode_face(image)
+        return state["faces"][student_id]
+
+    @app.get("/")
+    def index():
+        return render_template("index.html", threshold=state["threshold"])
+
+    @app.post("/verify_student")
+    def verify_student():
+        data = request.get_json(silent=True)
+        data = data if isinstance(data, dict) else {}
+        given = [str(data.get(key, "")).strip() for key in ("student_id", "student_name", "student_email")]
+        rows = query("SELECT * FROM students WHERE id = ?", (given[0],))
+        if not rows or [v.casefold() for v in given[1:]] != [rows[0][k].casefold() for k in ("name", "email")]:
+            log_event("Failed student verification")
+            return jsonify(message="These details do not match a registered student."), 403
+        session["student_id"] = given[0]
+        with lock:
+            state["filters"][given[0]] = EventFilter()
+        log_event(f"Student {given[0]} verified")
+        return jsonify(message=f"Verified. Good luck, {rows[0]['name']}.")
+
+    @app.post("/set_threshold")
+    def set_threshold():
+        data = request.get_json(silent=True)
+        value = data.get("threshold") if isinstance(data, dict) else None
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
+            return jsonify(message="The threshold must be a number between 0 and 1."), 400
+        with lock:
+            state["threshold"] = float(value)
+        log_event(f"Threshold set to {value}")
+        return jsonify(message=f"Threshold set to {value}.")
+
+    @app.post("/analyze_frame")
+    def analyze_frame():
+        """Check one JPEG frame sent by the page."""
+        student_id = session.get("student_id")
+        if not student_id:
+            return jsonify(message="Verify the student first."), 401
+        image = read_image(request.get_data())
+        if image is None:
+            return jsonify(message="That is not an image."), 400
+
+        with lock:
+            if state["detector"] is None:
+                state["detector"] = load_detector()
+            findings = state["detector"].analyse(image, reference_face(student_id))
+            findings = [f for f in findings if f.confidence >= state["threshold"]]
+            events = state["filters"].setdefault(student_id, EventFilter()).update(findings, time.monotonic())
+
+        if events:
+            name = f"{student_id}-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}.jpg"
+            (app.config["DATA_DIR"] / "frames" / name).write_bytes(
+                cv2.imencode(".jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR))[1].tobytes()
+            )
+            for event in events:
+                query(
+                    "INSERT INTO detections (timestamp, student_id, frame_path, label, confidence)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (timestamp(), student_id, name, event.label, round(event.confidence, 2)),
+                )
+            summary = ", ".join(f"{e.label} ({e.confidence:.2f})" for e in events)
+            threading.Thread(
+                target=send_email_alert,
+                args=(f"AI Guardian: check student {student_id}", f"{timestamp()}: {summary}\nFrame: {name}"),
+                daemon=True,
+            ).start()
+        return jsonify(findings=[f._asdict() for f in findings])
+
+    @app.get("/detections")
+    def detections():
+        """The verified student's latest events, newest first."""
+        if "student_id" not in session:
+            return jsonify(message="Verify the student first."), 401
+        rows = query(
+            "SELECT timestamp, label, confidence FROM detections WHERE student_id = ? ORDER BY id DESC LIMIT 50",
+            (session["student_id"],),
+        )
+        return jsonify([dict(row) for row in rows])
+
+    @app.cli.command("add-student")
+    @click.argument("student_id")
+    @click.argument("name")
+    @click.argument("email")
+    @click.option("--photo", type=click.Path(exists=True, dir_okay=False), help="Clear photo showing only this student.")
+    def add_student(student_id, name, email, photo):
+        """Register a student, optionally with a photo for face matching."""
+        if not STUDENT_ID.fullmatch(student_id):
+            raise click.BadParameter("use 1 to 32 letters, digits, hyphens or underscores", param_hint="STUDENT_ID")
+        if photo:
+            image = read_image(Path(photo).read_bytes())
+            if image is None:
+                raise click.BadParameter("not a readable image", param_hint="--photo")
+            try:
+                (detector or load_detector()).encode_face(image)
+            except ValueError as error:
+                raise click.BadParameter(str(error), param_hint="--photo") from error
+        try:
+            query("INSERT INTO students (id, name, email) VALUES (?, ?, ?)", (student_id, name.strip(), email.strip()))
+        except sqlite3.IntegrityError:
+            raise click.ClickException(f"Student {student_id} is already registered.") from None
+        if photo:
+            shutil.copyfile(photo, app.config["DATA_DIR"] / "faces" / student_id)
+        click.echo(f"Registered {student_id}{'' if photo else ' without a photo, so faces will not be matched'}.")
+
+    return app
+
+
+if __name__ == "__main__":
+    print("Loading the models. The first run downloads the EfficientDet weights.")
+    create_app(detector=load_detector()).run(host="127.0.0.1", port=5000)

@@ -1,0 +1,3 @@
+-r requirements.txt
+pytest>=8
+scikit-image>=0.22  # sample portrait for the model tests
