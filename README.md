@@ -25,7 +25,7 @@ The page sends one picture every 2 seconds. A finding is logged when its confide
 
 ## Setup
 
-You need Python 3.11 or newer, plus CMake and a C++ compiler, because `face_recognition` compiles dlib. That step can take several minutes.
+You need Python 3.11 to 3.13, plus CMake and a C++ compiler, because `face_recognition` compiles dlib. That step can take several minutes.
 
 ```bash
 python -m venv .venv

@@ -1,9 +1,9 @@
 flask>=3.0
 numpy>=1.26
 opencv-python-headless>=4.9
-# Object detection
-torch>=2.2
-torchvision>=0.17
+# Object detection. effdet does not import with the newest PyTorch, which dropped torch.jit.script.
+torch>=2.2,<2.8
+torchvision>=0.17,<0.23
 effdet>=0.4.1
 # Faces. dlib is compiled during installation, which needs CMake and a C++ compiler.
 face_recognition>=1.3
