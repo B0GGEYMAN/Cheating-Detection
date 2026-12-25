@@ -74,6 +74,20 @@ def test_verification(client):
         assert client.post("/verify_student", json=wrong).status_code == 403
 
 
+@pytest.mark.parametrize("student_id", ["\ud800", "S1\0", "x" * 100_000, ["S1"], None, 1e400])
+def test_strange_student_ids_are_refused(client, student_id):
+    assert client.post("/verify_student", json=ASHA | {"student_id": student_id}).status_code == 403
+
+
+def test_guessing_a_students_details_is_slowed_down(client, other, monkeypatch):
+    for guess in range(guardian.MAX_FAILURES):
+        assert client.post("/verify_student", json=ASHA | {"student_email": f"{guess}@example.com"}).status_code == 403
+    assert client.post("/verify_student", json=ASHA).status_code == 429
+    assert other.post("/verify_student", json=BEN).status_code == 200  # only the guessed id has to wait
+    monkeypatch.setattr(guardian, "FAILURE_WINDOW", 0)
+    assert client.post("/verify_student", json=ASHA).status_code == 200
+
+
 def test_frames_and_events_need_a_verified_student(client):
     assert send(client).status_code == 401
     assert client.get("/detections").status_code == 401

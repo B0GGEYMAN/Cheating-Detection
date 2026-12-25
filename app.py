@@ -28,6 +28,8 @@ MAX_FRAME_PIXELS = 1920 * 1080  # the page sends about 640 x 480; bigger ones ho
 CONFIRM_FRAMES = 2  # a finding must appear in this many frames in a row before it is logged
 REPEAT_AFTER = 30  # seconds before the same finding is logged again
 MAX_GAP = 30  # seconds without a frame after which "in a row" starts again
+MAX_FAILURES = 5  # wrong sign-ins for one student id
+FAILURE_WINDOW = 60  # seconds in which they are counted
 STUDENT_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")
 
 SCHEMA = """
@@ -139,6 +141,8 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
     lock = threading.Lock()  # guards ``state``: the models check one picture at a time
     state = {"detector": detector, "faces": {}}
     monitors: dict[str, Monitor] = {}  # by student id
+    sign_in_lock = threading.Lock()  # guards ``failures``
+    failures: list[tuple[str, float]] = []  # student id and time of recent wrong sign-ins
 
     def reference_face(student_id: str):
         """The registered face, or None when no photo was added."""
@@ -157,13 +161,21 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
     def verify_student():
         data = request.get_json(silent=True)
         data = data if isinstance(data, dict) else {}
-        given = [str(data.get(key, "")).strip() for key in ("student_id", "student_name", "student_email")]
-        rows = query("SELECT * FROM students WHERE id = ?", (given[0],))
-        if not rows or [v.casefold() for v in given[1:]] != [rows[0][k].casefold() for k in ("name", "email")]:
-            log_event("Failed student verification")
-            return jsonify(message="These details do not match a registered student."), 403
-        session["student_id"] = given[0]
-        log_event(f"Student {given[0]} verified")
+        student_id, *given = (str(data.get(key, "")).strip() for key in ("student_id", "student_name", "student_email"))
+        if not STUDENT_ID.fullmatch(student_id):
+            student_id = ""  # never registered
+        now = time.monotonic()
+        with sign_in_lock:
+            failures[:] = [(who, when) for who, when in failures if now - when < FAILURE_WINDOW]
+            if sum(who == student_id for who, _ in failures) >= MAX_FAILURES:
+                return jsonify(message="Too many wrong attempts. Wait a minute, then try again."), 429
+            rows = query("SELECT * FROM students WHERE id = ?", (student_id,))
+            if not rows or [v.casefold() for v in given] != [rows[0][k].casefold() for k in ("name", "email")]:
+                failures.append((student_id, now))
+                log_event("Failed student verification")
+                return jsonify(message="These details do not match a registered student."), 403
+        session["student_id"] = student_id
+        log_event(f"Student {student_id} verified")
         return jsonify(message=f"Verified. Good luck, {rows[0]['name']}.")
 
     @app.post("/set_threshold")
