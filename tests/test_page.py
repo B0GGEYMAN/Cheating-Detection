@@ -132,3 +132,9 @@ def test_page_fits_a_small_phone(page):
         " return [...document.querySelectorAll('.container *')].filter((e) => edge(e) > limit).map((e) => e.id); }"
     )
     assert sticking_out == []
+
+
+def test_an_unanswered_camera_prompt_says_what_to_do(page):
+    page.evaluate("window.promptDelay = 100000")
+    verify(page)
+    status(page, "If nothing happens, reload the page")

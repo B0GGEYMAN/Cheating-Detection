@@ -193,7 +193,7 @@
 
   // Start video stream
   async function startVideo() {
-    show('status', 'Allow the camera if your browser asks.', true);
+    show('status', 'Allow the camera when your browser asks. If nothing happens, reload the page and verify again.', true);
     try {
       video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
       video.hidden = false;
