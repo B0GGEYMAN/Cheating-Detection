@@ -9,6 +9,7 @@ from detector import Finding, head_direction, letterbox
 
 JPEG = cv2.imencode(".jpg", np.full((48, 64, 3), 128, np.uint8))[1].tobytes()
 ASHA = {"student_id": "S1", "student_name": "Asha Rao", "student_email": "asha@example.com"}
+BEN = {"student_id": "S2", "student_name": "Ben", "student_email": "ben@example.com"}
 
 
 class FakeDetector:
@@ -38,6 +39,15 @@ def web(tmp_path, detector):
 def client(web):
     assert web.test_cli_runner().invoke(args=["add-student", "S1", "Asha Rao", "asha@example.com"]).exit_code == 0
     return web.test_client()
+
+
+@pytest.fixture
+def other(web, client):
+    """A second student, already verified."""
+    web.test_cli_runner().invoke(args=["add-student", *BEN.values()])
+    other = web.test_client()
+    assert other.post("/verify_student", json=BEN).status_code == 200
+    return other
 
 
 def send(client, data=JPEG):
@@ -82,8 +92,19 @@ def test_threshold_decides_what_counts(client, detector):
     assert len(send(client).json["findings"]) == 1
 
 
+def test_threshold_is_changed_only_by_the_student_it_applies_to(web, client, other, detector):
+    client.post("/verify_student", json=ASHA)
+    assert web.test_client().post("/set_threshold", json={"threshold": 1}).status_code == 401
+    assert other.post("/set_threshold", json={"threshold": 1}).status_code == 200
+    assert 'value="1.0"' in other.get("/").text and 'value="0.7"' in client.get("/").text
+    detector.findings = [Finding("Cell phone", 0.9)]
+    assert send(other).json == {"findings": []}
+    assert len(send(client).json["findings"]) == 1
+
+
 @pytest.mark.parametrize("value", [-0.1, 1.1, "0.5", None, True, float("nan")])
 def test_bad_thresholds_are_refused(client, value):
+    client.post("/verify_student", json=ASHA)
     assert client.post("/set_threshold", json={"threshold": value}).status_code == 400
 
 
@@ -93,13 +114,10 @@ def test_bad_frames_are_refused(client, data):
     assert send(client, data).status_code == 400
 
 
-def test_students_see_only_their_own_events(web, client, detector):
-    web.test_cli_runner().invoke(args=["add-student", "S2", "Ben", "ben@example.com"])
+def test_students_see_only_their_own_events(client, other, detector):
     client.post("/verify_student", json=ASHA)
     detector.findings = [Finding("Book", 0.9)]
     send(client), send(client)
-    other = web.test_client()
-    other.post("/verify_student", json={"student_id": "S2", "student_name": "Ben", "student_email": "ben@example.com"})
     assert labels(client) == ["Book"] and labels(other) == []
 
 

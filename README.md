@@ -71,7 +71,7 @@ pytest
 
 - This is a prototype. Its accuracy has not been measured on real exams.
 - A finding is a reason to look at the saved picture, not proof of cheating. Reading, thinking or poor light can trigger one.
-- The threshold can be changed from the student's page, which suits a demo but not a real exam.
+- Students can change their own threshold from the page, which suits a demo but not a real exam. Each change is written to the `logs` table.
 - The student's face must be at least about 80 pixels wide in the 640-pixel picture, so they need to sit fairly close.
 - Head direction is a rough guess and does not track the eyes.
 - A photo held up to the camera can pass the face check.
