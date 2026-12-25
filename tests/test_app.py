@@ -1,5 +1,6 @@
 """Web app tests. A stand-in detector is used, so no model is needed."""
 
+import gc
 import io
 import re
 import sqlite3
@@ -7,6 +8,7 @@ import ssl
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import cv2
@@ -16,7 +18,13 @@ import pytest
 import app as guardian
 from detector import Detector, Finding, head_direction, letterbox
 
-JPEG = cv2.imencode(".jpg", np.full((48, 64, 3), 128, np.uint8))[1].tobytes()
+
+
+def picture(brightness):
+    return cv2.imencode(".jpg", np.full((48, 64, 3), brightness, np.uint8))[1].tobytes()
+
+
+JPEG = picture(128)
 
 
 def add(web, student_id="S1", name="Asha Rao", *options) -> str:
@@ -31,10 +39,20 @@ def try_code(client, code, student_id="S1"):
 
 
 def sign_in(web, code, student_id="S1"):
-    """A browser in which the student has signed in."""
+    """A page in which the student has signed in. It sends the number of its sign-in with every picture."""
     client = web.test_client()
-    assert try_code(client, code, student_id).status_code == 200
+    answer = try_code(client, code, student_id)
+    assert answer.status_code == 200
+    client.environ_base["HTTP_X_SIGN_IN"] = str(answer.json["sign_in"])
     return client
+
+
+def in_background(call, *args):
+    """Start a request that will wait, and return the function that waits for its status code."""
+    answers = []
+    thread = threading.Thread(target=lambda: answers.append(call(*args).status_code))
+    thread.start()
+    return lambda: thread.join(5) or answers[0]
 
 
 class FakeDetector:
@@ -48,6 +66,19 @@ class FakeDetector:
     def analyse(self, image, reference=None):
         self.references.append(reference)
         return self.findings
+
+    def hold(self):
+        """Make the next pictures wait. Returns an event for "one has started" and one that lets them go on."""
+        started, release = threading.Event(), threading.Event()
+        analyse = self.analyse
+
+        def held(image, reference=None):
+            started.set()
+            release.wait(5)
+            return analyse(image, reference)
+
+        self.analyse = held
+        return started, release
 
 
 @pytest.fixture
@@ -176,32 +207,21 @@ def test_event_is_confirmed_logged_once_and_saved(web, client, detector, tmp_pat
 def test_verifying_again_does_not_reset_what_was_seen(web, client, code, detector):
     detector.findings = [Finding("Cell phone", 0.9)]
     for _ in range(6):
-        try_code(client, code)
+        client.environ_base["HTTP_X_SIGN_IN"] = str(try_code(client, code).json["sign_in"])
         send(client)
     assert labels(web) == ["Cell phone"]
 
 
-def test_a_student_has_one_picture_checked_at_a_time(web, client, code, detector):
-    started, release = threading.Event(), threading.Event()
-
-    def slow_analyse(image, reference=None):
-        started.set()
-        release.wait(5)
-        return []
-
-    detector.analyse = slow_analyse
-    answers = []
-    first = threading.Thread(target=lambda: answers.append(send(client).status_code))
-    first.start()
+def test_a_sign_in_has_one_picture_checked_at_a_time(client, detector):
+    started, release = detector.hold()
+    first = in_background(send, client)
     assert started.wait(5)
-    second_tab = sign_in(web, code)  # does not wait for the models
-    assert send(second_tab).status_code == 429
+    assert send(client).status_code == 429
     release.set()
-    first.join()
-    assert answers == [200] and send(second_tab).status_code == 200
+    assert first() == 200 and send(client).status_code == 200
 
 
-def test_a_stalled_upload_does_not_block_the_next_picture(web, client, code):
+def test_a_stalled_upload_does_not_block_the_next_picture(client):
     reading, release = threading.Event(), threading.Event()
 
     class Stalled(io.BytesIO):
@@ -210,14 +230,74 @@ def test_a_stalled_upload_does_not_block_the_next_picture(web, client, code):
             release.wait(5)
             return super().readinto(buffer)
 
-    stalled_tab = sign_in(web, code)
-    first = threading.Thread(target=lambda: stalled_tab.post("/analyze_frame", input_stream=Stalled(JPEG)))
-    first.start()
+    first = in_background(lambda: client.post("/analyze_frame", input_stream=Stalled(JPEG)))
     assert reading.wait(5)
     answer = send(client).status_code
     release.set()
-    first.join()
+    first()
     assert answer == 200
+
+
+@pytest.mark.parametrize("same_browser", [False, True])
+def test_clean_pictures_from_a_second_window_cannot_hide_a_phone(web, code, detector, same_browser):
+    detector.analyse = lambda image, reference=None: [Finding("Cell phone", 0.9)] if image.mean() < 100 else []
+    real, second = sign_in(web, code), sign_in(web, code)
+    if same_browser:
+        second.environ_base["HTTP_X_SIGN_IN"] = str(try_code(real, code).json["sign_in"])
+        second._cookies = real._cookies
+    for _ in range(50):
+        assert send(real, picture(20)).status_code == send(second, picture(200)).status_code == 200
+    assert labels(web) == ["Cell phone"]
+
+
+def test_a_second_window_cannot_block_the_real_camera(web, code, detector):
+    real, second = sign_in(web, code), sign_in(web, code)
+    started, release = detector.hold()
+    first = in_background(send, second)
+    assert started.wait(5)
+    answer = in_background(send, real)
+    time.sleep(0.2)  # it waits for its turn instead of being refused
+    release.set()
+    assert first() == answer() == 200
+
+
+def test_a_student_can_always_sign_in_again_and_the_oldest_sign_in_ends(web, code, other):
+    pages = [sign_in(web, code) for _ in range(guardian.ACTIVE_SIGN_INS + 1)]
+    assert [send(page).status_code for page in pages] == [401] + [200] * guardian.ACTIVE_SIGN_INS
+    other.environ_base["HTTP_X_SIGN_IN"] = pages[-1].environ_base["HTTP_X_SIGN_IN"]
+    assert send(other).status_code == 401  # nobody can use the sign-in of somebody else
+
+
+def test_sign_ins_at_the_same_moment_get_different_numbers(web, code):
+    answers = []
+    threads = [threading.Thread(target=lambda: answers.append(try_code(web.test_client(), code).json)) for _ in range(8)]
+    [thread.start() for thread in threads], [thread.join() for thread in threads]
+    assert len({answer["sign_in"] for answer in answers}) == 8
+
+
+def test_old_sign_ins_do_not_pile_up_in_memory(web, code):
+    gc.collect()
+    before = sum(isinstance(thing, guardian.Monitor) for thing in gc.get_objects())
+    for _ in range(20):
+        assert send(sign_in(web, code)).status_code == 200
+    gc.collect()
+    after = sum(isinstance(thing, guardian.Monitor) for thing in gc.get_objects())
+    assert after - before <= guardian.ACTIVE_SIGN_INS
+
+
+def test_signing_in_again_and_again_does_not_fill_the_queue(web, code, other, detector):
+    checked = []
+    analyse, detector.analyse = detector.analyse, lambda image, reference=None: checked.append(1) or analyse(image)
+    started, release = detector.hold()
+    waiting = [in_background(send, other)]
+    assert started.wait(5)
+    for _ in range(10):  # each of these pictures is waiting when the next sign-in ends an older one
+        waiting.append(in_background(send, sign_in(web, code)))
+        time.sleep(0.05)
+    release.set()
+    answers = [answer() for answer in waiting]
+    assert answers[0] == 200 and len(checked) == 1 + guardian.ACTIVE_SIGN_INS
+    assert answers.count(401) == 10 - guardian.ACTIVE_SIGN_INS
 
 
 def test_the_next_picture_is_checked_after_a_failed_one(client, detector):

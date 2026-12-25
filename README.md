@@ -24,6 +24,8 @@ Traditional proctoring methods, such as physical invigilation and online human m
 
 The page sends one picture every 2 seconds. A finding is logged when its confidence reaches the threshold in two pictures in a row, and at most once every 30 seconds. The picture is saved with it. The page tells the student only what they can correct: that their face is not visible or that the picture is too dark. Everything else is only for the examiner.
 
+"In a row" is counted for each sign-in, so clean pictures from a second window cannot interrupt the count of the first. A student can always sign in again. The newest three sign-ins stay active and a fourth ends the oldest, so one student has at most three pictures waiting to be checked.
+
 ## Setup
 
 You need Python 3.11 to 3.13, plus CMake and a C++ compiler, because `face_recognition` compiles dlib. That step can take several minutes.

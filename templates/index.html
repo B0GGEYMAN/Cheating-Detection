@@ -111,6 +111,7 @@
   const video = byId('videoStream');
   const cameraIsOn = () => video.srcObject?.getVideoTracks()[0].readyState === 'live';
   let verifying = false;
+  let signIn = ''; // the number of this page's sign-in
 
   function show(id, text, ok) {
     if (byId(id).textContent === text) return; // screen readers announce every change, even to the same text
@@ -122,7 +123,8 @@
     let response;
     try {
       const signal = AbortSignal.timeout?.(ANSWER_TIMEOUT); // older browsers go without the limit
-      response = await fetch(url, { method: 'POST', headers: { 'Content-Type': type }, body, signal });
+      const headers = { 'Content-Type': type, 'X-Sign-In': signIn };
+      response = await fetch(url, { method: 'POST', headers, body, signal });
     } catch {
       throw new Error('The server could not be reached.');
     }
@@ -142,6 +144,7 @@
         student_id: byId('studentId').value,
         access_code: byId('accessCode').value,
       }));
+      signIn = result.sign_in;
       show('verifyMessage', result.message, true);
       if (!cameraIsOn()) await startVideo();
     } catch (error) {

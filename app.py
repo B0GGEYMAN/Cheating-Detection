@@ -1,5 +1,6 @@
 """AI Guardian: a small web app that watches a webcam during an online exam."""
 
+import copy
 import datetime
 import hashlib
 import math
@@ -32,6 +33,7 @@ REPEAT_AFTER = 30  # seconds before the same finding is logged again
 # Seconds without a frame after which "in a row" starts again. A crowded server can take a minute or more
 # between two pictures of one student; after five minutes it is a new sitting.
 MAX_GAP = 300
+ACTIVE_SIGN_INS = 3  # for one student; a new one ends the oldest, so that nobody can fill the queue for the models
 STUDENT_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")
 
 SCHEMA = """
@@ -39,6 +41,7 @@ CREATE TABLE IF NOT EXISTS students (id TEXT PRIMARY KEY, name TEXT NOT NULL, em
 CREATE TABLE IF NOT EXISTS logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, event TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS logs_event ON logs (event);
 CREATE TABLE IF NOT EXISTS detections (
     id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, student_id TEXT NOT NULL,
     frame_path TEXT NOT NULL, label TEXT NOT NULL, confidence REAL NOT NULL
@@ -69,16 +72,16 @@ class EventFilter:
             if self.streaks[streak_name(f)] >= CONFIRM_FRAMES
             and now - self.logged_at.get(streak_name(f), -math.inf) >= REPEAT_AFTER
         ]
-        self.logged_at.update({streak_name(f): now for f in events})
+        self.logged_at = self.logged_at | {streak_name(f): now for f in events}
         return events
 
 
 class Monitor:
-    """What the server remembers about one student while it runs."""
+    """What the server remembers about one sign-in while it runs."""
 
-    def __init__(self):
-        self.events = EventFilter()
-        self.checking = threading.Lock()  # held while one of the student's pictures is checked
+    def __init__(self, events: EventFilter | None = None):
+        self.events = events or EventFilter()
+        self.checking = threading.Lock()  # held while a picture of this sign-in is checked
 
 
 def query(sql: str, args: tuple = ()) -> list[sqlite3.Row]:
@@ -115,8 +118,10 @@ def give_new_code(student_id: str) -> None:
     click.echo(f"Access code for {student_id}: {code[:4]}-{code[4:8]}-{code[8:]} (it is not shown again)")
 
 
-def log_event(event: str) -> None:
-    query("INSERT INTO logs (timestamp, event) VALUES (?, ?)", (timestamp(datetime.datetime.now()), event))
+def sign_ins(student_id: str, limit: int = -1) -> list[int]:
+    """The numbers of the student's sign-ins, newest first. Each sign-in is one row in ``logs``."""
+    event = f"Student {student_id} verified"
+    return [row["id"] for row in query("SELECT id FROM logs WHERE event = ? ORDER BY id DESC LIMIT ?", (event, limit))]
 
 
 def send_email_alert(subject: str, message: str) -> None:
@@ -172,7 +177,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
 
     lock = threading.Lock()  # guards ``state``: the models check one picture at a time
     state = {"detector": detector, "faces": {}}
-    monitors: dict[str, Monitor] = {}  # by student id
+    monitors: dict[int, Monitor] = {}  # by number of the sign-in
 
     def reference_face(student_id: str):
         """The registered face, or None when no photo was added."""
@@ -182,10 +187,14 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
             state["faces"][student_id] = None if image is None else state["detector"].encode_face(image)
         return state["faces"][student_id]
 
-    def signed_in() -> bool:
-        """Whether this browser signed in with the code that is valid now."""
-        who = session.get("student_id"), session.get("code")
-        return bool(query("SELECT 1 FROM students WHERE id = ? AND code = ?", who))
+    def active_sign_in() -> int | None:
+        """The number of the sign-in that sent this picture, or None if it has ended.
+
+        The cookie says which student it is. The page adds the number, because windows of one browser share the cookie.
+        """
+        student_id, number = session.get("student_id"), request.headers.get("X-Sign-In", type=int)
+        known = query("SELECT 1 FROM students WHERE id = ? AND code = ?", (student_id, session.get("code")))
+        return number if known and number in sign_ins(student_id, ACTIVE_SIGN_INS) else None
 
     @app.get("/")
     def index():
@@ -196,22 +205,33 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         data = request.get_json(silent=True)
         data = data if isinstance(data, dict) else {}
         student_id, code = str(data.get("student_id", "")).strip(), digest(str(data.get("access_code", "")))
-        known = STUDENT_ID.fullmatch(student_id) and query("SELECT * FROM students WHERE id = ? AND code = ?", (student_id, code))
+        if not STUDENT_ID.fullmatch(student_id):
+            student_id = ""  # never registered
+        known = query("SELECT name FROM students WHERE id = ? AND code = ?", (student_id, code))
         if not known:  # Tries are not limited: nobody can guess 48 random bits, but a limit could lock the student out.
             return jsonify(message="This ID and access code do not match. Your examiner can give you a new code."), 403
-        session["student_id"], session["code"] = student_id, code
-        log_event(f"Student {student_id} verified")
-        return jsonify(message=f"Verified. Good luck, {known[0]['name']}.")
+        # Signing in again in the same browser does not start "in a row" from zero. It is a copy, so that the
+        # pictures of an older window that is still open do not mix with the new ones.
+        previous = monitors.get(session.get("sign_in")) if session.get("student_id") == student_id else None
+        now = timestamp(datetime.datetime.now())
+        event = f"Student {student_id} verified"
+        number = query("INSERT INTO logs (timestamp, event) VALUES (?, ?) RETURNING id", (now, event))[0]["id"]
+        monitors[number] = Monitor(copy.copy(previous.events) if previous else None)
+        for ended in sign_ins(student_id)[ACTIVE_SIGN_INS:]:
+            monitors.pop(ended, None)
+        session.update(student_id=student_id, code=code, sign_in=number)
+        return jsonify(message=f"Verified. Good luck, {known[0]['name']}.", sign_in=number)
 
     @app.post("/analyze_frame")
     def analyze_frame():
         """Check one JPEG frame sent by the page."""
         taken = datetime.datetime.now()  # before waiting for the models
-        if not signed_in():
-            return jsonify(message="Sign in first."), 401
+        sign_in = active_sign_in()
+        if not sign_in:
+            return jsonify(message="This sign-in has ended. Sign in again."), 401
         student_id = session["student_id"]
         data = request.get_data()  # before taking the lock, so a stalled upload cannot hold it
-        monitor = monitors.setdefault(student_id, Monitor())
+        monitor = monitors.setdefault(sign_in, Monitor())
         # Refused, not queued: otherwise one student's pictures could pile up and delay everyone's.
         if not monitor.checking.acquire(blocking=False):
             return jsonify(message="Your last picture is still being checked."), 429
@@ -222,11 +242,13 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
             if image.shape[0] * image.shape[1] > MAX_FRAME_PIXELS:
                 return jsonify(message="That picture is too large."), 400
             with lock:
+                if not active_sign_in():  # newer ones came while this picture waited
+                    return jsonify(message="This sign-in has ended. Sign in again."), 401
                 if state["detector"] is None:
                     state["detector"] = load_detector()
                 findings = state["detector"].analyse(image, reference_face(student_id))
-            findings = [f for f in findings if f.confidence >= threshold]
-            events = monitor.events.update(findings, time.monotonic())
+                findings = [f for f in findings if f.confidence >= threshold]
+                events = monitor.events.update(findings, time.monotonic())
         finally:
             monitor.checking.release()
 
@@ -270,7 +292,8 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         known = query("SELECT name FROM students WHERE id = ?", (student_id,))
         if known and known[0]["name"].casefold() != name.strip().casefold():  # or old findings would get a new name
             raise click.ClickException(f"{student_id} already belongs to {known[0]['name']}.")
-        query("INSERT OR REPLACE INTO students (id, name, email) VALUES (?, ?, ?)", (student_id, name.strip(), email.strip()))
+        details = student_id, name.strip(), email.strip()
+        query("INSERT OR REPLACE INTO students (id, name, email) VALUES (?, ?, ?)", details)
         if photo:
             shutil.copyfile(photo, app.config["DATA_DIR"] / "faces" / student_id)
         click.echo(f"Registered {student_id}{'' if photo else ' without a photo, so faces will not be matched'}.")
