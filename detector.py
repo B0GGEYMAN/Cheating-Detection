@@ -39,14 +39,16 @@ def head_direction(landmarks: dict) -> Finding:
     """Judge from where the nose sits between the eyes, with left and right as the student sees them.
 
     Centred means facing the camera. The confidence grows with the turn and reaches 1 when the
-    nose is halfway to the outer corner of an eye.
+    nose is halfway to the outer corner of an eye. The position is measured along the line between
+    the eyes, not across the picture, so tilting the head to a shoulder does not count as turning.
     """
-    image_left = min(x for x, _ in landmarks["left_eye"])
-    image_right = max(x for x, _ in landmarks["right_eye"])
-    if image_right <= image_left:
+    image_left = np.array(min(landmarks["left_eye"]), float)
+    image_right = np.array(max(landmarks["right_eye"]), float)
+    if image_right[0] <= image_left[0]:
         return Finding("Looking Forward", 1.0)
-    nose = np.mean([x for x, _ in landmarks["nose_tip"]])
-    offset = (nose - image_left) / (image_right - image_left) - 0.5
+    eye_line = image_right - image_left
+    nose = np.mean(landmarks["nose_tip"], axis=0)
+    offset = np.dot(nose - image_left, eye_line) / np.dot(eye_line, eye_line) - 0.5
     if abs(offset) < 0.1:
         return Finding("Looking Forward", 1.0)
     # The camera image is not mirrored, so the student's left is on the right of the picture.

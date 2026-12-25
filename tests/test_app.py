@@ -164,6 +164,15 @@ def test_head_direction(nose, label):
     assert head_direction(face).label == label
 
 
+@pytest.mark.parametrize("nose, label", [(50, "Looking Forward"), (75, "Looking Left"), (25, "Looking Right")])
+@pytest.mark.parametrize("tilt", [-30, -20, 0, 20, 30])
+def test_tilting_the_head_is_not_looking_away(nose, label, tilt):
+    face = {"left_eye": [(0, 0), (30, 0)], "right_eye": [(70, 0), (100, 0)], "nose_tip": [(nose, 55)]}
+    cos, sin = np.cos(np.radians(tilt)), np.sin(np.radians(tilt))
+    tilted = {part: [(x * cos - y * sin, x * sin + y * cos) for x, y in points] for part, points in face.items()}
+    assert head_direction(tilted).label == label
+
+
 def test_letterbox_keeps_the_shape():
     out = letterbox(np.full((240, 320, 3), 255, np.uint8))
     assert out.shape == (512, 512, 3) and out.dtype == np.float32
