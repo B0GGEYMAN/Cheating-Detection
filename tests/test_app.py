@@ -238,13 +238,14 @@ def test_huge_frames_do_not_reach_the_models(client, detector):
     assert detector.references == []
 
 
-def test_an_image_that_unpacks_to_too_many_pixels_is_not_decoded():
-    bomb = cv2.imencode(".png", np.zeros((8000, 8000), np.uint8))[1].tobytes()
-    assert len(bomb) < 200_000
+@pytest.mark.parametrize("width, height, read", [(8192, 6144, True), (8000, 8000, False)])
+def test_a_50_megapixel_photo_is_read_but_a_larger_image_is_not_decoded(width, height, read):
+    image = cv2.imencode(".png", np.zeros((height, width), np.uint8))[1].tobytes()
+    assert len(image) < 200_000  # small files can unpack to a lot
     # OpenCV reads its limit when it is first imported, so this needs a new process.
-    code = "import app, sys; print(app.read_image(sys.stdin.buffer.read()))"
-    run = subprocess.run([sys.executable, "-c", code], input=bomb, capture_output=True, cwd=Path(guardian.__file__).parent)
-    assert run.stdout.strip() == b"None", run.stderr.decode()
+    code = "import app, sys; print(app.read_image(sys.stdin.buffer.read()) is not None)"
+    run = subprocess.run([sys.executable, "-c", code], input=image, capture_output=True, cwd=Path(guardian.__file__).parent)
+    assert run.stdout.decode().strip() == str(read), run.stderr.decode()
 
 
 def test_students_see_only_their_own_events(client, other, detector):

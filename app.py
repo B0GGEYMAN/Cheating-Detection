@@ -15,9 +15,9 @@ from contextlib import closing
 from email.message import EmailMessage
 from pathlib import Path
 
-# A small file can unpack to gigabytes. OpenCV reads this limit when it is imported; 50 million
-# pixels still fits a large phone photo.
-os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", "50000000")
+# A small file can unpack to gigabytes. OpenCV reads this limit when it is imported; 60 million
+# pixels still fits the largest photo of a 50 megapixel phone, 8192 x 6144.
+os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", "60000000")
 
 import click
 import cv2
@@ -272,7 +272,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         if photo:
             image = read_image(Path(photo).read_bytes())
             if image is None:
-                raise click.BadParameter("not a readable image of at most 50 megapixels", param_hint="--photo")
+                raise click.BadParameter("not a readable image of at most 60 megapixels", param_hint="--photo")
             try:
                 (detector or load_detector()).encode_face(image)
             except ValueError as error:
