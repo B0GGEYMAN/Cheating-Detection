@@ -431,7 +431,8 @@ def test_one_students_copy_holds_its_own_pictures_and_nobody_else(web, client, o
     page = report(web, tmp_path, "S1")
     assert "Asha Rao" in page and "Ben" not in page
     assert page.count("data:image/jpeg;base64,/9j/") == 1 and "frames/" not in page
-    assert web.test_cli_runner().invoke(args=["report", "S9"]).exit_code != 0
+    for unknown in ("S9", "", "../S1"):
+        assert "not registered" in web.test_cli_runner().invoke(args=["report", unknown]).output
 
 
 def test_the_report_can_be_made_while_the_server_works(web, client, tmp_path):
@@ -468,7 +469,7 @@ def test_the_examiner_sets_the_threshold(tmp_path, detector, monkeypatch):
         assert labels(web) == logged
 
 
-@pytest.mark.parametrize("value", ["-0.1", "1.1", "0,5", "nan", "high"])
+@pytest.mark.parametrize("value", ["-0.1", "1.1", "0,5", "nan", "high", " "])
 def test_a_wrong_threshold_stops_the_server(tmp_path, monkeypatch, value):
     monkeypatch.setenv("THRESHOLD", value)
     with pytest.raises(SystemExit, match="THRESHOLD must be a number from 0 to 1"):
@@ -554,6 +555,8 @@ def test_a_replaced_photo_is_used_without_a_restart(web, detector, tmp_path):
         photo.write_bytes(picture(brightness))
         send(sign_in(web, add(web, "S1", "Asha Rao", "--photo", str(photo))), picture(brightness))
     assert [round(reference) for reference in detector.references] == [50, 200]
+    details = ["add-student", "S1", "Asha Rao", "new@example.com"]
+    assert "without a photo" not in web.test_cli_runner().invoke(args=details).output  # the old one is still used
 
 
 @pytest.mark.skipif(os.name == "nt", reason="chmod has no effect on Windows")
@@ -637,6 +640,60 @@ def test_the_page_says_what_is_recorded_and_for_how_long(tmp_path, detector, mon
         assert part in page
 
 
+def test_a_student_stays_signed_in_when_the_server_restarts(web, client, detector, tmp_path, monkeypatch):
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    key = (tmp_path / "secret_key").read_text()
+    assert len(key) == 64 and guardian.create_app(tmp_path / "other").secret_key != key
+    client.application = guardian.create_app(tmp_path, detector)
+    assert send(client).status_code == 200
+
+
+def test_the_secret_key_from_the_environment_is_not_written_down(tmp_path, monkeypatch):
+    monkeypatch.setenv("SECRET_KEY", "from the environment")
+    assert guardian.create_app(tmp_path).secret_key == "from the environment"
+    assert not (tmp_path / "secret_key").exists()
+
+
+def test_an_empty_key_file_is_replaced(tmp_path, monkeypatch):
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    (tmp_path / "secret_key").touch()  # as after a full disk
+    assert len(guardian.create_app(tmp_path).secret_key) == 64
+
+
+@pytest.mark.parametrize("site, status", [("cross-site", 403), ("same-site", 403), ("none", 403), ("same-origin", 200)])
+def test_other_sites_cannot_use_the_students_cookie(client, code, site, status):
+    client.environ_base["HTTP_SEC_FETCH_SITE"] = site
+    assert send(client).status_code == try_code(client, code).status_code == status
+    assert client.get("/").status_code == 200  # a link from another site still opens the page
+
+
+def test_pages_cannot_be_framed_or_stored(client):
+    for answer in (client.get("/"), send(client), client.get("/nothing")):
+        assert answer.headers["Content-Security-Policy"] == "frame-ancestors 'none'"
+        assert answer.headers["X-Content-Type-Options"] == "nosniff"
+        assert answer.headers["Cache-Control"] == "no-store"
+
+
+def test_one_email_for_each_student_in_ten_minutes(web, code, other, detector, monkeypatch):
+    mails, now = [], [0.0]
+    monkeypatch.setattr(guardian, "send_email_alert", lambda subject, message: mails.append(subject[-2:]))
+    monkeypatch.setattr(guardian.time, "monotonic", lambda: now[0])
+    detector.findings = [Finding("Cell phone", 0.9)]
+    first, second = sign_in(web, code), sign_in(web, code)
+
+    def ten_minutes():
+        for _ in range(300):
+            send(first), send(second)
+            now[0] += 2
+        time.sleep(0.2)  # emails are sent in the background
+
+    ten_minutes()
+    assert len(labels(web)) == 40 and mails == ["S1"]  # one finding every 30 seconds in each window
+    send(other), send(other)
+    ten_minutes()
+    assert mails == ["S1", "S2", "S1"]
+
+
 def test_bad_ids_are_refused(web):
     assert web.test_cli_runner().invoke(args=["add-student", "../S3", "Eve", "eve@example.com"]).exit_code != 0
 
@@ -680,8 +737,8 @@ def test_mail_password_is_sent_only_to_a_checked_server(monkeypatch):
     assert calls == [("mail.example.com", 587), (ssl.CERT_REQUIRED, True), ("u", "p"), ("admin@example.com", "Check S1")]
 
 
-def test_event_filter():
-    events, phone = guardian.EventFilter(), [Finding("Cell phone", 0.9)]
+def test_findings_become_events_when_they_are_confirmed():
+    events, phone = guardian.Monitor(), [Finding("Cell phone", 0.9)]
     assert events.update(phone, 0) == []
     assert events.update([], 2) == []  # a gap starts the count again
     assert events.update(phone, 4) == []
@@ -749,21 +806,21 @@ def test_letterbox_keeps_the_shape():
     assert out[383, 511].min() > 0 and not out[384:].any()
 
 
-def test_event_filter_does_not_join_findings_far_apart():
-    events, phone = guardian.EventFilter(), [Finding("Cell phone", 0.9)]
+def test_findings_far_apart_are_not_in_a_row():
+    events, phone = guardian.Monitor(), [Finding("Cell phone", 0.9)]
     assert events.update(phone, 0) == []
     assert events.update(phone, 3600) == []
     assert events.update(phone, 3602) == phone
 
 
 def test_a_half_dark_picture_does_not_restart_the_count():
-    events = guardian.EventFilter()
+    events = guardian.Monitor()
     findings = [[Finding("Picture too dark", 1.0)], [Finding("No face visible", 1.0)]]
     logged = [events.update(findings[i % 2], 2 * i) for i in range(60)]
     assert sum(map(len, logged)) == 4  # two minutes, once every 30 seconds
 
 
 def test_a_phone_is_logged_when_pictures_are_checked_slowly():
-    events, phone = guardian.EventFilter(), [Finding("Cell phone", 0.9)]
+    events, phone = guardian.Monitor(), [Finding("Cell phone", 0.9)]
     assert events.update(phone, 0) == []
     assert events.update(phone, 31) == phone

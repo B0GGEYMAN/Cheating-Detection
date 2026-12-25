@@ -26,21 +26,20 @@ import cv2
 import numpy as np
 from flask import Flask, current_app, jsonify, render_template, request, session
 
+from detector import Detector
+
 DEFAULT_THRESHOLD = 0.7
 MAX_FRAME_PIXELS = 1920 * 1080  # the page sends about 640 x 480; bigger ones hold up the models
 CONFIRM_FRAMES = 2  # a finding must appear in this many frames in a row before it is logged
 REPEAT_AFTER = 30  # seconds before the same finding is logged again
-# Seconds without a frame after which "in a row" starts again. A crowded server can take a minute or more
-# between two pictures of one student; after five minutes it is a new sitting.
-MAX_GAP = 300
+MAX_GAP = 300  # seconds without a frame after which "in a row" starts again; a crowded server can take a minute
 ACTIVE_SIGN_INS = 3  # for one student; a new one ends the oldest, so that nobody can fill the queue for the models
+MAIL_EVERY = 600  # seconds between two emails about one student
 STUDENT_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS students (id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, event TEXT NOT NULL
-);
+CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, event TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS logs_event ON logs (event);
 CREATE TABLE IF NOT EXISTS detections (
     id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, student_id TEXT NOT NULL,
@@ -50,17 +49,15 @@ CREATE TABLE IF NOT EXISTS pictures (student_id TEXT NOT NULL, sign_in INTEGER N
 CREATE INDEX IF NOT EXISTS pictures_student ON pictures (student_id);
 """
 
-# When a student was seen, for each day. LAG gives the picture before, so ``gap`` is the time between two pictures.
-# When an older sign-in sends a picture after a newer one, both are in use.
+# When a student was seen on each day. ``gap`` is the time since the picture before. A picture from an older sign-in
+# after one from a newer sign-in means that both are in use.
 DAYS_SEEN = """
 SELECT day, time(min(time), 'unixepoch', 'localtime') AS first, time(max(time), 'unixepoch', 'localtime') AS last,
     total(gap) FILTER (WHERE gap > 10) AS unseen, count(*) FILTER (WHERE gap > 10) AS gaps, max(gap) AS longest,
     max(sign_in < sign_in_before) AS several
-FROM (
-    SELECT *, time - lag(time) OVER same_day AS gap, lag(sign_in) OVER same_day AS sign_in_before
-    FROM (SELECT *, date(time, 'unixepoch', 'localtime') AS day FROM pictures WHERE student_id = ?)
-    WINDOW same_day AS (PARTITION BY day ORDER BY time)
-)
+FROM (SELECT *, time - lag(time) OVER same_day AS gap, lag(sign_in) OVER same_day AS sign_in_before
+      FROM (SELECT *, date(time, 'unixepoch', 'localtime') AS day FROM pictures WHERE student_id = ?)
+      WINDOW same_day AS (PARTITION BY day ORDER BY time))
 GROUP BY day
 """
 
@@ -70,13 +67,15 @@ def streak_name(finding) -> str:
     return "No face visible" if finding.label == "Picture too dark" else finding.label
 
 
-class EventFilter:
-    """Turns findings from single frames into events: confirmed first, then not repeated too often."""
+class Monitor:
+    """One sign-in. Turns findings from single frames into events: confirmed first, then not repeated too often."""
 
     def __init__(self):
         self.streaks: dict[str, int] = {}
         self.logged_at: dict[str, float] = {}
         self.last_frame = -math.inf
+        self.last_picture = b""  # its hash
+        self.checking = threading.Lock()  # held while a picture of this sign-in is checked
 
     def update(self, findings: list, now: float) -> list:
         if now - self.last_frame > MAX_GAP:
@@ -92,15 +91,6 @@ class EventFilter:
         return events
 
 
-class Monitor:
-    """What the server remembers about one sign-in while it runs."""
-
-    def __init__(self, previous: "Monitor | None" = None):
-        self.events = copy.copy(previous.events) if previous else EventFilter()
-        self.last_picture = previous.last_picture if previous else b""  # its hash
-        self.checking = threading.Lock()  # held while a picture of this sign-in is checked
-
-
 def query(sql: str, args: tuple = ()) -> list[sqlite3.Row]:
     """Run one statement and commit it."""
     with closing(sqlite3.connect(current_app.config["DATA_DIR"] / "proctoring.db")) as db, db:
@@ -108,19 +98,22 @@ def query(sql: str, args: tuple = ()) -> list[sqlite3.Row]:
         return db.execute(sql, args).fetchall()
 
 
-def timestamp(moment: datetime.datetime) -> str:
-    return moment.strftime("%Y-%m-%d %H:%M:%S")
+def timestamp(moment: datetime.datetime | None = None) -> str:
+    """How a time is stored and shown. Without a moment it is now."""
+    return (moment or datetime.datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def must_be_registered(student_id: str) -> None:
+    if not query("SELECT 1 FROM students WHERE id = ?", (student_id,)):
+        raise click.ClickException(f"Student {student_id} is not registered.")
 
 
 def setting(name: str, default: float, low: float, high: float) -> float:
     """A number from an environment variable. A typing mistake stops the server instead of changing the rules."""
-    try:
-        value = float(os.environ.get(name) or default)
-    except ValueError:
-        value = math.nan  # outside every range
-    if not low <= value <= high:
+    text = os.environ.get(name) or str(default)
+    if not re.fullmatch(r"\d*\.?\d+", text) or not low <= float(text) <= high:
         raise SystemExit(f"{name} must be a number from {low} to {high}.")
-    return value
+    return float(text)
 
 
 def digest(code: str) -> str:
@@ -135,12 +128,12 @@ def give_new_code(student_id: str) -> None:
     click.echo(f"Access code for {student_id}: {code[:4]}-{code[4:8]}-{code[8:]} (it is not shown again)")
 
 
-def delete_data(value: str, detections: str, **others: str) -> None:
+def delete_data(data_dir: Path, value: str, detections: str, **others: str) -> None:
     """Delete the rows that match a condition, the pictures they name, and the reports, which may show both."""
-    data_dir = current_app.config["DATA_DIR"]
     with closing(sqlite3.connect(data_dir / "proctoring.db")) as db, db:
         db.execute("PRAGMA secure_delete = ON")  # or deleted text could still be found in the file
-        for (frame,) in db.execute(f"DELETE FROM detections WHERE {detections} RETURNING frame_path", (value,)).fetchall():
+        named = db.execute(f"DELETE FROM detections WHERE {detections} RETURNING frame_path", (value,)).fetchall()
+        for (frame,) in named:
             (data_dir / "frames" / frame).unlink(missing_ok=True)
         for table, condition in others.items():
             db.execute(f"DELETE FROM {table} WHERE {condition}", (value,))
@@ -187,42 +180,40 @@ def jpeg(rgb: np.ndarray) -> bytes:
     return cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))[1].tobytes()
 
 
-def load_detector():
-    from detector import Detector
-
-    return Detector()
-
-
 def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
     """Build the app. Tests pass their own ``detector``; otherwise the models load on first use."""
     threshold = setting("THRESHOLD", DEFAULT_THRESHOLD, 0, 1)
     keep_days = setting("KEEP_DAYS", 30, 1, 3650)
     app = Flask(__name__)
+    data_dir = Path(data_dir)
+    for folder in ("faces", "frames"):
+        (data_dir / folder).mkdir(parents=True, exist_ok=True)
+    data_dir.chmod(0o700)  # closed to other accounts on this computer; has no effect on Windows
+    key_file = data_dir / "secret_key"  # signs the cookies; kept, so that students stay signed in after a restart
+    if not os.environ.get("SECRET_KEY") and not (key_file.exists() and key_file.read_text()):
+        key_file.write_text(secrets.token_hex(32))
     app.config.update(
-        DATA_DIR=Path(data_dir),
-        SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_hex(32),
+        DATA_DIR=data_dir,
+        SECRET_KEY=os.environ.get("SECRET_KEY") or key_file.read_text(),
         SESSION_COOKIE_SAMESITE="Lax",
         MAX_CONTENT_LENGTH=2 * 1024 * 1024,
     )
-    for folder in ("faces", "frames"):
-        (app.config["DATA_DIR"] / folder).mkdir(parents=True, exist_ok=True)
-    app.config["DATA_DIR"].chmod(0o700)  # closed to other accounts on this computer; has no effect on Windows
-    with closing(sqlite3.connect(app.config["DATA_DIR"] / "proctoring.db")) as db, db:
+    with closing(sqlite3.connect(data_dir / "proctoring.db")) as db, db:
         db.executescript(SCHEMA)
         if "code" not in [column[1] for column in db.execute("PRAGMA table_info(students)")]:
             db.execute("ALTER TABLE students ADD COLUMN code TEXT NOT NULL DEFAULT ''")  # matches no code
-    with app.app_context():
-        oldest = timestamp(datetime.datetime.now() - datetime.timedelta(days=keep_days))
-        time_shown = "datetime(time, 'unixepoch', 'localtime') < ?"
-        delete_data(oldest, detections="timestamp < ?", logs="timestamp < ?", pictures=time_shown)
+    oldest = timestamp(datetime.datetime.now() - datetime.timedelta(days=keep_days))
+    seen = "datetime(time, 'unixepoch', 'localtime') < ?"
+    delete_data(data_dir, oldest, detections="timestamp < ?", logs="timestamp < ?", pictures=seen)
 
     lock = threading.Lock()  # guards ``state``: the models check one picture at a time
     state = {"detector": detector, "faces": {}}  # faces by student id and time of the photo
     monitors: dict[int, Monitor] = {}  # by number of the sign-in
+    mailed: dict[str, float] = {}  # by student id, when the last email about them was sent
 
     def reference_face(student_id: str):
         """The registered face, or None when no photo was added."""
-        photo = app.config["DATA_DIR"] / "faces" / student_id
+        photo = data_dir / "faces" / student_id
         if not photo.exists():
             return None
         version = student_id, photo.stat().st_mtime_ns  # a replaced photo is read again
@@ -231,13 +222,23 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         return state["faces"][version]
 
     def active_sign_in() -> int | None:
-        """The number of the sign-in that sent this picture, or None if it has ended.
-
-        The cookie says which student it is. The page adds the number, because windows of one browser share the cookie.
-        """
+        """The number of the sign-in that sent this picture, or None if it has ended."""
+        # The cookie says which student. The page adds the number, because windows of one browser share the cookie.
         student_id, number = session.get("student_id"), request.headers.get("X-Sign-In", type=int)
         known = query("SELECT 1 FROM students WHERE id = ? AND code = ?", (student_id, session.get("code")))
         return number if known and number in sign_ins(student_id, ACTIVE_SIGN_INS) else None
+
+    @app.before_request
+    def refuse_other_sites():
+        if request.method == "POST" and request.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin":
+            return jsonify(message="Requests from other sites are refused."), 403  # they would carry the cookie
+
+    @app.after_request
+    def add_headers(response):
+        response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"  # no other site can show the page
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.get("/")
     def index():
@@ -248,18 +249,18 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         data = request.get_json(silent=True)
         data = data if isinstance(data, dict) else {}
         student_id, code = str(data.get("student_id", "")).strip(), digest(str(data.get("access_code", "")))
-        if not STUDENT_ID.fullmatch(student_id):
-            student_id = ""  # never registered
-        known = query("SELECT name FROM students WHERE id = ? AND code = ?", (student_id, code))
+        right = "SELECT name FROM students WHERE id = ? AND code = ?"
+        known = STUDENT_ID.fullmatch(student_id) and query(right, (student_id, code))
         if not known:  # Tries are not limited: nobody can guess 48 random bits, but a limit could lock the student out.
             return jsonify(message="This ID and access code do not match. Your examiner can give you a new code."), 403
-        # Signing in again in the same browser does not start "in a row" from zero. The new monitor has a copy, so
-        # that the pictures of an older window that is still open do not mix with the new ones.
+        # Signing in again in the same browser does not start "in a row" from zero. It is a copy, so that the pictures
+        # of an older window that is still open do not mix with the new ones.
         previous = monitors.get(session.get("sign_in")) if session.get("student_id") == student_id else None
-        now = timestamp(datetime.datetime.now())
-        event = f"Student {student_id} verified"
-        number = query("INSERT INTO logs (timestamp, event) VALUES (?, ?) RETURNING id", (now, event))[0]["id"]
-        monitors[number] = Monitor(previous)
+        monitor = copy.copy(previous or Monitor())
+        monitor.checking = threading.Lock()
+        row = timestamp(), f"Student {student_id} verified"
+        number = query("INSERT INTO logs VALUES (NULL, ?, ?) RETURNING id", row)[0]["id"]
+        monitors[number] = monitor
         for ended in sign_ins(student_id)[ACTIVE_SIGN_INS:]:
             monitors.pop(ended, None)
         session.update(student_id=student_id, code=code, sign_in=number)
@@ -283,38 +284,35 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
                 if not active_sign_in():  # newer ones came while this picture waited
                     return jsonify(message="This sign-in has ended. Sign in again."), 401
                 image = read_image(data)  # one at a time, because a small file can unpack to 300 MB
-                if image is None:
-                    return jsonify(message="That is not an image."), 400
-                if image.shape[0] * image.shape[1] > MAX_FRAME_PIXELS:
-                    return jsonify(message="That picture is too large."), 400
-                if state["detector"] is None:
-                    state["detector"] = load_detector()
+                if image is None or image.shape[0] * image.shape[1] > MAX_FRAME_PIXELS:
+                    return jsonify(message="That is not a picture, or it is too large."), 400
+                state["detector"] = state["detector"] or Detector()
                 findings = state["detector"].analyse(image, reference_face(student_id))
                 findings = [f for f in findings if f.confidence >= threshold]
-                events = monitor.events.update(findings, time.monotonic())
+                now = time.monotonic()
+                events = monitor.update(findings, now)
+                alert = events and now - mailed.get(student_id, -math.inf) >= MAIL_EVERY
+                if alert:
+                    mailed[student_id] = now
             shown = hashlib.sha256(data).digest()
-            is_new, monitor.last_picture = shown != monitor.last_picture, shown
+            if shown != monitor.last_picture:  # a frozen camera sends the same picture for ever, and that is not seeing
+                query("INSERT INTO pictures VALUES (?, ?, ?)", (student_id, sign_in, taken.timestamp()))
+            monitor.last_picture = shown
         finally:
             monitor.checking.release()
 
-        if is_new:  # a frozen camera sends the same picture for ever, and that is not seeing the student
-            query("INSERT INTO pictures VALUES (?, ?, ?)", (student_id, sign_in, taken.timestamp()))
         if events:
             name = f"{student_id}-{taken:%Y%m%d-%H%M%S-%f}.jpg"
             for event in events:
-                query(
-                    "INSERT INTO detections (timestamp, student_id, frame_path, label, confidence)"
-                    " VALUES (?, ?, ?, ?, ?)",
-                    (timestamp(taken), student_id, name, event.label, round(event.confidence, 2)),
-                )
+                row = timestamp(taken), student_id, name, event.label, round(event.confidence, 2)
+                query("INSERT INTO detections VALUES (NULL, ?, ?, ?, ?, ?)", row)
             # After its rows, because a picture that no row names would never be deleted.
-            (app.config["DATA_DIR"] / "frames" / name).write_bytes(jpeg(image))
-            summary = ", ".join(f"{e.label} ({e.confidence:.2f})" for e in events)
-            threading.Thread(
-                target=send_email_alert,
-                args=(f"AI Guardian: check student {student_id}", f"{timestamp(taken)}: {summary}\nFrame: {name}"),
-                daemon=True,
-            ).start()
+            (data_dir / "frames" / name).write_bytes(jpeg(image))
+        if alert:
+            seen = ", ".join(f"{e.label} ({e.confidence:.2f})" for e in events)
+            text = f"{timestamp(taken)}: {seen}\nPicture: {name}\nThis is not proof. To see everything: flask report"
+            mail = f"AI Guardian: check student {student_id}", text
+            threading.Thread(target=send_email_alert, args=mail, daemon=True).start()
         # Only what an honest student can correct. The rest would tell a cheater what the camera does not notice.
         return jsonify(problem=next((f.label for f in findings if streak_name(f) == "No face visible"), None))
 
@@ -333,64 +331,59 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
                 raise click.BadParameter("not a readable image of at most 60 megapixels", param_hint="--photo")
             photo = jpeg(image)  # without what a phone adds, such as the place; the new file is what gets checked
             try:
-                (detector or load_detector()).encode_face(read_image(photo))
+                (detector or Detector()).encode_face(read_image(photo))
             except ValueError as error:
                 raise click.BadParameter(str(error), param_hint="--photo") from error
-        known = query("SELECT name FROM students WHERE id = ?", (student_id,))
-        if known and known[0]["name"].casefold() != name.strip().casefold():  # or old findings would get a new name
-            raise click.ClickException(f"{student_id} already belongs to {known[0]['name']}.")
-        details = student_id, name.strip(), email.strip()
-        query("INSERT OR REPLACE INTO students (id, name, email) VALUES (?, ?, ?)", details)
+        name = name.strip()
+        for known in query("SELECT name FROM students WHERE id = ?", (student_id,)):
+            if known["name"].casefold() != name.casefold():  # old findings would get the new name
+                raise click.ClickException(f"{student_id} already belongs to {known['name']}.")
+        query("INSERT OR REPLACE INTO students (id, name, email) VALUES (?, ?, ?)", (student_id, name, email.strip()))
         if photo:
-            (app.config["DATA_DIR"] / "faces" / student_id).write_bytes(photo)
-        click.echo(f"Registered {student_id}{'' if photo else ' without a photo, so faces will not be matched'}.")
+            (data_dir / "faces" / student_id).write_bytes(photo)
+        has_photo = (data_dir / "faces" / student_id).exists()
+        click.echo(f"Registered {student_id}{'' if has_photo else ' without a photo, so faces will not be matched'}.")
         give_new_code(student_id)
 
     @app.cli.command("new-code")
     @click.argument("student_id")
     def new_code(student_id):
         """Replace a student's access code. Whoever signed in with the old one has to sign in again."""
-        if not query("SELECT 1 FROM students WHERE id = ?", (student_id,)):
-            raise click.ClickException(f"Student {student_id} is not registered.")
+        must_be_registered(student_id)
         give_new_code(student_id)
 
     @app.cli.command("remove-student")
     @click.argument("student_id")
     def remove_student(student_id):
         """Delete a student and everything stored about them, and all reports."""
-        if not query("SELECT 1 FROM students WHERE id = ?", (student_id,)):
-            raise click.ClickException(f"Student {student_id} is not registered.")
-        (app.config["DATA_DIR"] / "faces" / student_id).unlink(missing_ok=True)
-        one = "student_id = ?"  # GLOB, because LIKE would take the _ in S_1 for any letter
-        delete_data(student_id, detections=one, pictures=one, students="id = ?", logs="event GLOB 'Student ' || ? || ' *'")
+        must_be_registered(student_id)
+        (data_dir / "faces" / student_id).unlink(missing_ok=True)
+        theirs = "student_id = ?"
+        named = "event GLOB 'Student ' || ? || ' *'"  # LIKE would take the _ in S_1 for any letter
+        delete_data(data_dir, student_id, detections=theirs, pictures=theirs, students="id = ?", logs=named)
         click.echo(f"Deleted everything about {student_id}. Make a new report with: flask report")
 
     @app.cli.command("report")
     @click.argument("student_id", required=False)
     def report(student_id):
         """Write a page about all students for the examiner, or a copy about one that holds its own pictures."""
-        students = query("SELECT * FROM students WHERE id = ? OR ? IS NULL ORDER BY id", (student_id, student_id))
-        if student_id and not students:
-            raise click.ClickException(f"Student {student_id} is not registered.")
+        if student_id is not None:
+            must_be_registered(student_id)
 
         def source(frame: str) -> str:
-            file = app.config["DATA_DIR"] / "frames" / frame
+            file = data_dir / "frames" / frame
             if student_id and file.exists():
                 return "data:image/jpeg;base64," + base64.b64encode(file.read_bytes()).decode()
             return f"frames/{frame}"
 
-        about = [
-            {
-                **student,
-                "sign_ins": len(sign_ins(student["id"])),
-                "days": query(DAYS_SEEN, (student["id"],)),
-                "findings": query("SELECT * FROM detections WHERE student_id = ? ORDER BY id", (student["id"],)),
-            }
-            for student in students
-        ]
-        page = app.config["DATA_DIR"] / (f"report-{student_id}.html" if student_id else "report.html")
-        made = timestamp(datetime.datetime.now())
-        page.write_text(render_template("report.html", students=about, source=source, made=made), encoding="utf-8")
+        students = []
+        for student in query("SELECT * FROM students WHERE id = ? OR ? IS NULL ORDER BY id", (student_id, student_id)):
+            who = (student["id"],)
+            findings = query("SELECT * FROM detections WHERE student_id = ? ORDER BY id", who)
+            students.append((student, len(sign_ins(*who)), query(DAYS_SEEN, who), findings))
+        page = data_dir / (f"report-{student_id}.html" if student_id else "report.html")
+        text = render_template("report.html", students=students, source=source, made=timestamp())
+        page.write_text(text, encoding="utf-8")
         click.echo(f"Open {page.resolve()} in a browser.")
 
     return app
@@ -398,4 +391,4 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
 
 if __name__ == "__main__":
     print("Loading the models. The first run downloads the EfficientDet weights.")
-    create_app(detector=load_detector()).run(host="127.0.0.1", port=5000)
+    create_app(detector=Detector()).run(host="127.0.0.1", port=5000)

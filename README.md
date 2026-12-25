@@ -73,13 +73,13 @@ Set these as environment variables.
 |---|---|
 | `THRESHOLD` | how sure the software must be before a finding counts, from 0 to 1; the default is 0.7. A lower value finds more and is wrong more often |
 | `KEEP_DAYS` | days after which findings, saved pictures and times are deleted; the default is 30 |
-| `SECRET_KEY` | keeps students signed in when the server restarts |
-| `EMAIL_HOST`, `ADMIN_EMAIL` | turn on email alerts and say who gets them |
+| `SECRET_KEY` | signs the cookies of students who are signed in. Without it, a random key is made once and kept in `dataset/secret_key` |
+| `EMAIL_HOST`, `ADMIN_EMAIL` | turn on email alerts and say who gets them: at most one about each student in 10 minutes |
 | `EMAIL_PORT`, `EMAIL_USER`, `EMAIL_PASSWORD` | mail server login; the port defaults to 587 |
 
 ### Personal data
 
-`dataset/` holds the students' details and photos, the saved pictures, the database and the reports.
+`dataset/` holds the students' details and photos, the saved pictures, the database, the reports and the key for the cookies.
 
 - Before the camera starts, the page says what is recorded, who sees it, for how long, that the software makes mistakes and whom to ask for another arrangement. The student has to tick a box to go on.
 - A registered photo is saved as a new file, so the place and other details that a phone writes into a photo are not kept. A photo registered with an older version still has them until the student is registered again.
@@ -95,7 +95,7 @@ detector.py            EfficientDet, face matching and head direction
 templates/index.html   the page the student sees
 templates/report.html  the report for the examiner
 tests/                 pytest suite
-dataset/               created on first run: database, photos, saved pictures and reports
+dataset/               created on first run: database, photos, saved pictures, reports and key
 ```
 
 ## Tests
@@ -115,4 +115,6 @@ pytest
 - The student's face must be at least about 80 pixels wide in the 640-pixel picture, so they need to sit fairly close.
 - Head direction is a rough guess and does not track the eyes.
 - A photo held up to the camera can pass the face check.
+- These cannot be detected: a program that sends pictures instead of the page, a video that is played in a loop as the camera, a student who gives their ID and code to somebody else (unless a photo is registered and the faces differ), and anything outside the picture, such as notes behind the camera or a second device.
+- The page needs the student to leave it open. When it is closed, the report shows the time that was not seen, but not why.
 - The server listens on this computer only. Other computers would need HTTPS, because browsers allow the camera only on secure pages.
