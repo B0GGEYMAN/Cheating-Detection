@@ -1,0 +1,144 @@
+"""Web app tests. A stand-in detector is used, so no model is needed."""
+
+import cv2
+import numpy as np
+import pytest
+
+import app as guardian
+from detector import Finding, head_direction, letterbox
+
+JPEG = cv2.imencode(".jpg", np.full((48, 64, 3), 128, np.uint8))[1].tobytes()
+ASHA = {"student_id": "S1", "student_name": "Asha Rao", "student_email": "asha@example.com"}
+
+
+class FakeDetector:
+    def __init__(self):
+        self.findings = []
+        self.references = []
+
+    def encode_face(self, image):
+        return np.ones(128)
+
+    def analyse(self, image, reference=None):
+        self.references.append(reference)
+        return self.findings
+
+
+@pytest.fixture
+def detector():
+    return FakeDetector()
+
+
+@pytest.fixture
+def web(tmp_path, detector):
+    return guardian.create_app(tmp_path, detector)
+
+
+@pytest.fixture
+def client(web):
+    assert web.test_cli_runner().invoke(args=["add-student", "S1", "Asha Rao", "asha@example.com"]).exit_code == 0
+    return web.test_client()
+
+
+def send(client, data=JPEG):
+    return client.post("/analyze_frame", data=data, content_type="image/jpeg")
+
+
+def labels(client):
+    return [row["label"] for row in client.get("/detections").json]
+
+
+def test_page_loads(client):
+    page = client.get("/").text
+    assert 'value="0.7"' in page and page.rstrip().endswith("</html>")
+
+
+def test_verification(client):
+    assert client.post("/verify_student", json=ASHA | {"student_name": "asha rao"}).status_code == 200
+    for wrong in (ASHA | {"student_id": "S2"}, ASHA | {"student_email": "x@example.com"}, {}, []):
+        assert client.post("/verify_student", json=wrong).status_code == 403
+
+
+def test_frames_and_events_need_a_verified_student(client):
+    assert send(client).status_code == 401
+    assert client.get("/detections").status_code == 401
+
+
+def test_event_is_confirmed_logged_once_and_saved(client, detector, tmp_path):
+    client.post("/verify_student", json=ASHA)
+    detector.findings = [Finding("Cell phone", 0.9)]
+    assert send(client).json == {"findings": [{"label": "Cell phone", "confidence": 0.9}]}
+    assert labels(client) == []  # one frame is not enough
+    send(client), send(client)
+    assert labels(client) == ["Cell phone"]
+    assert len(list((tmp_path / "frames").iterdir())) == 1
+
+
+def test_threshold_decides_what_counts(client, detector):
+    client.post("/verify_student", json=ASHA)
+    detector.findings = [Finding("Book", 0.6)]
+    assert send(client).json == {"findings": []}
+    assert client.post("/set_threshold", json={"threshold": 0.5}).status_code == 200
+    assert len(send(client).json["findings"]) == 1
+
+
+@pytest.mark.parametrize("value", [-0.1, 1.1, "0.5", None, True, float("nan")])
+def test_bad_thresholds_are_refused(client, value):
+    assert client.post("/set_threshold", json={"threshold": value}).status_code == 400
+
+
+@pytest.mark.parametrize("data", [b"", b"not an image"])
+def test_bad_frames_are_refused(client, data):
+    client.post("/verify_student", json=ASHA)
+    assert send(client, data).status_code == 400
+
+
+def test_students_see_only_their_own_events(web, client, detector):
+    web.test_cli_runner().invoke(args=["add-student", "S2", "Ben", "ben@example.com"])
+    client.post("/verify_student", json=ASHA)
+    detector.findings = [Finding("Book", 0.9)]
+    send(client), send(client)
+    other = web.test_client()
+    other.post("/verify_student", json={"student_id": "S2", "student_name": "Ben", "student_email": "ben@example.com"})
+    assert labels(client) == ["Book"] and labels(other) == []
+
+
+def test_photo_is_used_for_matching(web, detector, tmp_path):
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(JPEG)
+    add = web.test_cli_runner().invoke
+    assert add(args=["add-student", "S1", "Asha Rao", "asha@example.com", "--photo", str(photo)]).exit_code == 0
+    client = web.test_client()
+    client.post("/verify_student", json=ASHA)
+    send(client)
+    assert detector.references[0] is not None
+
+
+def test_add_student_refuses_bad_and_repeated_ids(web, client):
+    add = web.test_cli_runner().invoke
+    assert add(args=["add-student", "../S3", "Eve", "eve@example.com"]).exit_code != 0
+    assert "already registered" in add(args=["add-student", "S1", "Eve", "eve@example.com"]).output
+
+
+def test_event_filter():
+    events, phone = guardian.EventFilter(), [Finding("Cell phone", 0.9)]
+    assert events.update(phone, 0) == []
+    assert events.update([], 2) == []  # a gap starts the count again
+    assert events.update(phone, 4) == []
+    assert events.update(phone, 6) == phone
+    assert events.update(phone, 20) == []
+    assert events.update(phone, 36) == phone
+
+
+@pytest.mark.parametrize(
+    "nose, label", [(50, "Looking Forward"), (55, "Looking Forward"), (70, "Looking Left"), (30, "Looking Right")]
+)
+def test_head_direction(nose, label):
+    face = {"left_eye": [(0, 0), (30, 0)], "right_eye": [(70, 0), (100, 0)], "nose_tip": [(nose, 40)]}
+    assert head_direction(face).label == label
+
+
+def test_letterbox_keeps_the_shape():
+    out = letterbox(np.full((240, 320, 3), 255, np.uint8))
+    assert out.shape == (512, 512, 3) and out.dtype == np.float32
+    assert out[383, 511].min() > 0 and not out[384:].any()

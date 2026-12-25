@@ -1,6 +1,78 @@
-Exams are critical for measuring students’ knowledge, skills, and academic performance. They’re used to assess competency, issue credentials, and promote merit-based advancement in education and the workplace. But exam fraud is a growing problem, especially with online and remote assessments. Cheating has evolved—from hidden notes and cell phones to impersonation and outside help. These dishonest practices undermine exam credibility, which is why you need robust and scalable proctoring solutions.
+# AI Guardian: Cheating Detection for Online Exams
 
-Traditional proctoring methods (e. g., physical invigilation and online human monitoring) have been used to prevent cheating, but they suffer from several limitations.
-Labor-intensive: Requires a large number of invigilators for large-scale examinations.
-Human error: Proctors may miss instances of subtle cheating, leading to inconsistent monitoring.
-When conducting large online exams with thousands of participants, scalability becomes an issue that makes monitoring very challenging.Privacy concerns are also raised for some online proctoring solutions that collect excessive data and engage in intrusive monitoring.These challenges highlight the need for advancements in technology-based exam proctoring to maintain academic integrity while achieving efficiency, fairness, and privacy.
+A small web app that watches a student's webcam during an online exam and logs moments an examiner should look at.
+
+Exams are critical for measuring students' knowledge, skills and academic performance. They are used to assess competency, issue credentials and promote merit-based advancement in education and the workplace. But exam fraud is a growing problem, especially with online and remote assessments. Cheating has evolved, from hidden notes and cell phones to impersonation and outside help.
+
+Traditional proctoring methods, such as physical invigilation and online human monitoring, have several limitations:
+
+- **Labour-intensive:** large exams need a large number of invigilators.
+- **Human error:** proctors may miss subtle cheating, leading to inconsistent monitoring.
+- **Scalability:** monitoring thousands of participants at once is very challenging.
+- **Privacy:** some online proctoring solutions collect excessive data and monitor intrusively.
+
+## What it detects
+
+| Logged as | How |
+|---|---|
+| Cell phone, Book | EfficientDet-D0 trained on COCO |
+| Another person | a second face, or a second person found by EfficientDet |
+| No face visible | face_recognition finds no face |
+| Face does not match | the face differs from the student's registered photo |
+| Looking Left, Looking Right | position of the nose between the eyes |
+
+The page sends one picture every 2 seconds. A finding is logged when its confidence reaches the threshold in two pictures in a row, and at most once every 30 seconds. The picture is saved with it.
+
+## Setup
+
+You need Python 3.11 or newer, plus CMake and a C++ compiler, because `face_recognition` compiles dlib. That step can take several minutes.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+
+flask add-student S1 "Asha Rao" asha@example.com --photo asha.jpg
+python app.py
+```
+
+Open <http://127.0.0.1:5000>, enter the same details and allow the camera. The first start downloads the EfficientDet weights. Without `--photo`, everything works except face matching.
+
+### Optional settings
+
+Set these as environment variables.
+
+| Variable | Meaning |
+|---|---|
+| `SECRET_KEY` | keeps students signed in when the server restarts |
+| `EMAIL_HOST`, `ADMIN_EMAIL` | turn on email alerts and say who gets them |
+| `EMAIL_PORT`, `EMAIL_USER`, `EMAIL_PASSWORD` | mail server login; the port defaults to 587 |
+
+## Files
+
+```
+app.py                 web server, database and email alerts
+detector.py            EfficientDet, face matching and head direction
+templates/index.html   the page the student sees
+tests/                 pytest suite
+dataset/               created on first run: database, photos and saved pictures
+```
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+`tests/test_app.py` uses a stand-in for the models. `tests/test_models.py` runs the real ones on a sample portrait and is skipped if they are not installed.
+
+## Limits
+
+- This is a prototype. Its accuracy has not been measured on real exams.
+- A finding is a reason to look at the saved picture, not proof of cheating. Reading, thinking or poor light can trigger one.
+- The threshold can be changed from the student's page, which suits a demo but not a real exam.
+- Head direction is a rough guess and does not track the eyes.
+- A photo held up to the camera can pass the face check.
+- `dataset/` holds personal data. Get consent, and delete it when it is no longer needed.
+- The server listens on this computer only. Other computers would need HTTPS, because browsers allow the camera only on secure pages.

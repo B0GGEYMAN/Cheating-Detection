@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Guardian - Proctoring System</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      background-color: #f4f4f9;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      flex-direction: column;
+    }
+
+    .container {
+      width: 90%;
+      max-width: 800px;
+      background-color: #ffffff;
+      padding: 20px;
+      border-radius: 10px;
+      box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
+    }
+
+    h1 {
+      font-size: 24px;
+      margin-bottom: 20px;
+      text-align: center;
+      color: #2e7d32;
+    }
+
+    input, button {
+      width: 100%;
+      padding: 10px;
+      margin-bottom: 10px;
+      border: 1px solid #ccc;
+      border-radius: 5px;
+      box-sizing: border-box;
+      font-size: 16px;
+    }
+
+    button {
+      background-color: #2e7d32;
+      color: white;
+      cursor: pointer;
+      border: none;
+    }
+
+    button:hover {
+      background-color: #1b5e20;
+    }
+
+    video {
+      width: 100%;
+      border-radius: 8px;
+      border: 1px solid #ccc;
+      margin-top: 10px;
+    }
+
+    .log-container {
+      max-height: 150px;
+      overflow-y: auto;
+      background-color: #f9f9f9;
+      padding: 10px;
+      border: 1px solid #ddd;
+      border-radius: 5px;
+      margin-top: 20px;
+    }
+
+    .log-entry {
+      padding: 5px;
+      border-bottom: 1px solid #eee;
+      font-size: 14px;
+    }
+
+    .threshold-input {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-top: 10px;
+    }
+
+    .threshold-input input { width: 90px; }
+    .threshold-input input, .threshold-input button { margin-bottom: 0; }
+
+    .notice { font-size: 14px; color: #444; }
+    .error { color: #b71c1c; }
+    .ok { color: #2e7d32; }
+
+    #status { min-height: 1.4em; font-weight: bold; }
+
+    @media (max-width: 600px) {
+      h1 {
+        font-size: 20px;
+      }
+    }
+  </style>
+</head>
+<body>
+
+<div class="container">
+  <h1>AI Guardian - Proctoring System</h1>
+
+  <!-- Student Verification Form -->
+  <form id="studentForm">
+    <label for="studentId">Student ID</label>
+    <input type="text" id="studentId" autocomplete="off" required />
+    <label for="studentName">Name</label>
+    <input type="text" id="studentName" autocomplete="name" required />
+    <label for="studentEmail">Email</label>
+    <input type="email" id="studentEmail" autocomplete="email" required />
+    <p class="notice">
+      Verifying starts your camera. A picture is checked every 2 seconds, and pictures of anything
+      unusual are saved for the examiner to review.
+    </p>
+    <button type="submit">Verify and start camera</button>
+    <p id="verifyMessage" role="status"></p>
+  </form>
+
+  <!-- Live Video Stream -->
+  <video id="videoStream" autoplay muted playsinline hidden></video>
+  <p id="status" role="status"></p>
+
+  <!-- Threshold Adjustment -->
+  <div class="threshold-input">
+    <label for="threshold">Threshold:</label>
+    <input type="number" id="threshold" min="0" max="1" step="0.01" value="{{ threshold }}" />
+    <button type="button" id="setThreshold">Set Threshold</button>
+  </div>
+  <p id="thresholdMessage" role="status"></p>
+
+  <!-- Event Log -->
+  <div class="log-container" id="eventLog">
+    <p class="log-entry">Event logs will appear here...</p>
+  </div>
+</div>
+
+<script>
+  const FRAME_INTERVAL = 2000;
+  const byId = (id) => document.getElementById(id);
+  const video = byId('videoStream');
+  let running = false;
+
+  function show(id, text, ok) {
+    byId(id).textContent = text;
+    byId(id).className = ok ? 'ok' : 'error';
+  }
+
+  async function post(url, body, type = 'application/json') {
+    const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': type }, body });
+    const result = await response.json().catch(() => ({ message: 'The server had a problem. Check its log.' }));
+    if (!response.ok) throw new Error(result.message);
+    return result;
+  }
+
+  // Verify student details, then start the camera
+  byId('studentForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const result = await post('/verify_student', JSON.stringify({
+        student_id: byId('studentId').value,
+        student_name: byId('studentName').value,
+        student_email: byId('studentEmail').value,
+      }));
+      show('verifyMessage', result.message, true);
+    } catch (error) {
+      show('verifyMessage', error.message, false);
+      return;
+    }
+    fetchEventLogs();
+    if (!running) startVideo();
+  });
+
+  // Start video stream
+  async function startVideo() {
+    try {
+      video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+      video.hidden = false;
+      await video.play();
+    } catch (error) {
+      show('status', 'The camera could not start. Allow access to it, then verify again.', false);
+      return;
+    }
+    running = true;
+    video.srcObject.getVideoTracks()[0].addEventListener('ended', () => {
+      running = false;
+      show('status', 'The camera stopped. Verify again to restart it.', false);
+    });
+    show('status', 'Checking the first picture. This can take a while.', true);
+    checkFrame();
+  }
+
+  // Send one picture, wait for the answer, then schedule the next
+  async function checkFrame() {
+    if (!running) return;
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      canvas.getContext('2d').drawImage(video, 0, 0);
+      const picture = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85));
+      const { findings } = await post('/analyze_frame', picture, 'image/jpeg');
+      if (running) {
+        show('status', findings.length ? findings.map((f) => f.label).join(', ') : 'All clear', !findings.length);
+      }
+      if (findings.length) await fetchEventLogs();
+    } catch (error) {
+      if (running) show('status', `The last picture was not checked: ${error.message}`, false);
+    }
+    setTimeout(checkFrame, FRAME_INTERVAL);
+  }
+
+  // Set cheating threshold
+  byId('setThreshold').addEventListener('click', async () => {
+    try {
+      const threshold = byId('threshold').valueAsNumber;
+      show('thresholdMessage', (await post('/set_threshold', JSON.stringify({ threshold }))).message, true);
+    } catch (error) {
+      show('thresholdMessage', error.message, false);
+    }
+  });
+
+  // Fetch and display event logs
+  async function fetchEventLogs() {
+    const response = await fetch('/detections');
+    if (!response.ok) return;
+    const logs = await response.json();
+    const entries = logs.map((log) => {
+      const entry = document.createElement('div');
+      entry.className = 'log-entry';
+      entry.textContent = `${log.timestamp}: ${log.label} - Confidence: ${log.confidence}`;
+      return entry;
+    });
+    if (!entries.length) entries.push('No events yet.');
+    byId('eventLog').replaceChildren(...entries);
+  }
+</script>
+</body>
+</html>
