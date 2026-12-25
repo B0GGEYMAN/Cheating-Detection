@@ -134,6 +134,26 @@ def test_a_student_has_one_picture_checked_at_a_time(web, client, other, detecto
     assert answers == [200] and send(second_tab).status_code == 200
 
 
+def test_event_time_is_when_the_picture_arrived(client, detector, tmp_path, monkeypatch):
+    clock = [guardian.datetime.datetime(2026, 1, 2, 9, 59, 58)]
+
+    class Clock(guardian.datetime.datetime):
+        @classmethod
+        def now(cls):
+            return clock[0]
+
+    def slow_analyse(image, reference=None):
+        clock[0] += guardian.datetime.timedelta(seconds=5)
+        return [Finding("Book", 0.9)]
+
+    client.post("/verify_student", json=ASHA)
+    monkeypatch.setattr(guardian.datetime, "datetime", Clock)
+    detector.analyse = slow_analyse
+    send(client), send(client)
+    assert client.get("/detections").json[0]["timestamp"] == "2026-01-02 10:00:03"
+    assert [frame.name for frame in (tmp_path / "frames").iterdir()] == ["S1-20260102-100003-000000.jpg"]
+
+
 def test_threshold_decides_what_counts(client, detector):
     client.post("/verify_student", json=ASHA)
     detector.findings = [Finding("Book", 0.6)]

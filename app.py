@@ -83,12 +83,12 @@ def query(sql: str, args: tuple = ()) -> list[sqlite3.Row]:
         return db.execute(sql, args).fetchall()
 
 
-def timestamp() -> str:
-    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+def timestamp(moment: datetime.datetime) -> str:
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def log_event(event: str) -> None:
-    query("INSERT INTO logs (timestamp, event) VALUES (?, ?)", (timestamp(), event))
+    query("INSERT INTO logs (timestamp, event) VALUES (?, ?)", (timestamp(datetime.datetime.now()), event))
 
 
 def send_email_alert(subject: str, message: str) -> None:
@@ -196,6 +196,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
     @app.post("/analyze_frame")
     def analyze_frame():
         """Check one JPEG frame sent by the page."""
+        taken = datetime.datetime.now()  # before waiting for the models
         student_id = session.get("student_id")
         if not student_id:
             return jsonify(message="Verify the student first."), 401
@@ -219,7 +220,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
             monitor.checking.release()
 
         if events:
-            name = f"{student_id}-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}.jpg"
+            name = f"{student_id}-{taken:%Y%m%d-%H%M%S-%f}.jpg"
             (app.config["DATA_DIR"] / "frames" / name).write_bytes(
                 cv2.imencode(".jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR))[1].tobytes()
             )
@@ -227,12 +228,12 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
                 query(
                     "INSERT INTO detections (timestamp, student_id, frame_path, label, confidence)"
                     " VALUES (?, ?, ?, ?, ?)",
-                    (timestamp(), student_id, name, event.label, round(event.confidence, 2)),
+                    (timestamp(taken), student_id, name, event.label, round(event.confidence, 2)),
                 )
             summary = ", ".join(f"{e.label} ({e.confidence:.2f})" for e in events)
             threading.Thread(
                 target=send_email_alert,
-                args=(f"AI Guardian: check student {student_id}", f"{timestamp()}: {summary}\nFrame: {name}"),
+                args=(f"AI Guardian: check student {student_id}", f"{timestamp(taken)}: {summary}\nFrame: {name}"),
                 daemon=True,
             ).start()
         return jsonify(findings=[f._asdict() for f in findings])
