@@ -363,6 +363,24 @@ def test_huge_frames_do_not_reach_the_models(client, detector):
     assert detector.references == []
 
 
+def test_pictures_are_unpacked_one_at_a_time(web, monkeypatch):
+    """A 787 KB JPEG can need 300 MB, so eight at once could fill the memory of a small server."""
+    read_image, unpacking, most = guardian.read_image, [], []
+
+    def slow_read(data):
+        unpacking.append(1)
+        most.append(len(unpacking))
+        time.sleep(0.05)
+        unpacking.pop()
+        return read_image(data)
+
+    monkeypatch.setattr(guardian, "read_image", slow_read)
+    pages = [sign_in(web, add(web, f"S{number}"), f"S{number}") for number in range(8)]
+    answers = [in_background(send, page) for page in pages]
+    assert [answer() for answer in answers] == [200] * 8
+    assert max(most) == 1
+
+
 @pytest.mark.parametrize("width, height, read", [(8192, 6144, True), (8000, 8000, False)])
 def test_a_50_megapixel_photo_is_read_but_a_larger_image_is_not_decoded(width, height, read):
     image = cv2.imencode(".png", np.zeros((height, width), np.uint8))[1].tobytes()

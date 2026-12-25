@@ -236,14 +236,14 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         if not monitor.checking.acquire(blocking=False):
             return jsonify(message="Your last picture is still being checked."), 429
         try:
-            image = read_image(data)
-            if image is None:
-                return jsonify(message="That is not an image."), 400
-            if image.shape[0] * image.shape[1] > MAX_FRAME_PIXELS:
-                return jsonify(message="That picture is too large."), 400
             with lock:
                 if not active_sign_in():  # newer ones came while this picture waited
                     return jsonify(message="This sign-in has ended. Sign in again."), 401
+                image = read_image(data)  # one at a time, because a small file can unpack to 300 MB
+                if image is None:
+                    return jsonify(message="That is not an image."), 400
+                if image.shape[0] * image.shape[1] > MAX_FRAME_PIXELS:
+                    return jsonify(message="That picture is too large."), 400
                 if state["detector"] is None:
                     state["detector"] = load_detector()
                 findings = state["detector"].analyse(image, reference_face(student_id))
