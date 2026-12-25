@@ -1,5 +1,6 @@
 """Web app tests. A stand-in detector is used, so no model is needed."""
 
+import ssl
 import subprocess
 import sys
 import threading
@@ -201,6 +202,37 @@ def test_add_student_refuses_bad_and_repeated_ids(web, client):
     add = web.test_cli_runner().invoke
     assert add(args=["add-student", "../S3", "Eve", "eve@example.com"]).exit_code != 0
     assert "already registered" in add(args=["add-student", "S1", "Eve", "eve@example.com"]).output
+
+
+def test_mail_password_is_sent_only_to_a_checked_server(monkeypatch):
+    calls = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout):
+            calls.append((host, port))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *error):
+            pass
+
+        def starttls(self, context=None):
+            calls.append(context and (context.verify_mode, context.check_hostname))
+
+        def login(self, user, password):
+            calls.append((user, password))
+
+        def send_message(self, mail):
+            calls.append((mail["To"], mail["Subject"]))
+
+    monkeypatch.setattr(guardian.smtplib, "SMTP", FakeSMTP)
+    settings = {"EMAIL_HOST": "mail.example.com", "ADMIN_EMAIL": "admin@example.com", "EMAIL_USER": "u", "EMAIL_PASSWORD": "p"}
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv("EMAIL_PORT", raising=False)
+    guardian.send_email_alert("Check S1", "Book (0.90)")
+    assert calls == [("mail.example.com", 587), (ssl.CERT_REQUIRED, True), ("u", "p"), ("admin@example.com", "Check S1")]
 
 
 def test_event_filter():

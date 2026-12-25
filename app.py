@@ -8,6 +8,7 @@ import secrets
 import shutil
 import smtplib
 import sqlite3
+import ssl
 import threading
 import time
 from contextlib import closing
@@ -101,7 +102,7 @@ def send_email_alert(subject: str, message: str) -> None:
     mail.set_content(message)
     try:
         with smtplib.SMTP(host, int(os.environ.get("EMAIL_PORT", "587")), timeout=15) as server:
-            server.starttls()
+            server.starttls(context=ssl.create_default_context())  # checks the certificate
             if user:
                 server.login(user, password)
             server.send_message(mail)
