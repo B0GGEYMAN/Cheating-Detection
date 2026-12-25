@@ -1,5 +1,6 @@
 """AI Guardian: a small web app that watches a webcam during an online exam."""
 
+import base64
 import copy
 import datetime
 import hashlib
@@ -46,6 +47,22 @@ CREATE TABLE IF NOT EXISTS detections (
     id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, student_id TEXT NOT NULL,
     frame_path TEXT NOT NULL, label TEXT NOT NULL, confidence REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pictures (student_id TEXT NOT NULL, sign_in INTEGER NOT NULL, time REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS pictures_student ON pictures (student_id);
+"""
+
+# When a student was seen, for each day. LAG gives the picture before, so ``gap`` is the time between two pictures.
+# When an older sign-in sends a picture after a newer one, both are in use.
+DAYS_SEEN = """
+SELECT day, time(min(time), 'unixepoch', 'localtime') AS first, time(max(time), 'unixepoch', 'localtime') AS last,
+    total(gap) FILTER (WHERE gap > 10) AS unseen, count(*) FILTER (WHERE gap > 10) AS gaps, max(gap) AS longest,
+    max(sign_in < sign_in_before) AS several
+FROM (
+    SELECT *, time - lag(time) OVER same_day AS gap, lag(sign_in) OVER same_day AS sign_in_before
+    FROM (SELECT *, date(time, 'unixepoch', 'localtime') AS day FROM pictures WHERE student_id = ?)
+    WINDOW same_day AS (PARTITION BY day ORDER BY time)
+)
+GROUP BY day
 """
 
 
@@ -79,8 +96,9 @@ class EventFilter:
 class Monitor:
     """What the server remembers about one sign-in while it runs."""
 
-    def __init__(self, events: EventFilter | None = None):
-        self.events = events or EventFilter()
+    def __init__(self, previous: "Monitor | None" = None):
+        self.events = copy.copy(previous.events) if previous else EventFilter()
+        self.last_picture = previous.last_picture if previous else b""  # its hash
         self.checking = threading.Lock()  # held while a picture of this sign-in is checked
 
 
@@ -210,13 +228,13 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         known = query("SELECT name FROM students WHERE id = ? AND code = ?", (student_id, code))
         if not known:  # Tries are not limited: nobody can guess 48 random bits, but a limit could lock the student out.
             return jsonify(message="This ID and access code do not match. Your examiner can give you a new code."), 403
-        # Signing in again in the same browser does not start "in a row" from zero. It is a copy, so that the
-        # pictures of an older window that is still open do not mix with the new ones.
+        # Signing in again in the same browser does not start "in a row" from zero. The new monitor has a copy, so
+        # that the pictures of an older window that is still open do not mix with the new ones.
         previous = monitors.get(session.get("sign_in")) if session.get("student_id") == student_id else None
         now = timestamp(datetime.datetime.now())
         event = f"Student {student_id} verified"
         number = query("INSERT INTO logs (timestamp, event) VALUES (?, ?) RETURNING id", (now, event))[0]["id"]
-        monitors[number] = Monitor(copy.copy(previous.events) if previous else None)
+        monitors[number] = Monitor(previous)
         for ended in sign_ins(student_id)[ACTIVE_SIGN_INS:]:
             monitors.pop(ended, None)
         session.update(student_id=student_id, code=code, sign_in=number)
@@ -249,9 +267,13 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
                 findings = state["detector"].analyse(image, reference_face(student_id))
                 findings = [f for f in findings if f.confidence >= threshold]
                 events = monitor.events.update(findings, time.monotonic())
+            shown = hashlib.sha256(data).digest()
+            is_new, monitor.last_picture = shown != monitor.last_picture, shown
         finally:
             monitor.checking.release()
 
+        if is_new:  # a frozen camera sends the same picture for ever, and that is not seeing the student
+            query("INSERT INTO pictures VALUES (?, ?, ?)", (student_id, sign_in, taken.timestamp()))
         if events:
             name = f"{student_id}-{taken:%Y%m%d-%H%M%S-%f}.jpg"
             (app.config["DATA_DIR"] / "frames" / name).write_bytes(
@@ -306,6 +328,34 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         if not query("SELECT 1 FROM students WHERE id = ?", (student_id,)):
             raise click.ClickException(f"Student {student_id} is not registered.")
         give_new_code(student_id)
+
+    @app.cli.command("report")
+    @click.argument("student_id", required=False)
+    def report(student_id):
+        """Write a page about all students for the examiner, or a copy about one that holds its own pictures."""
+        students = query("SELECT * FROM students WHERE id = ? OR ? IS NULL ORDER BY id", (student_id, student_id))
+        if student_id and not students:
+            raise click.ClickException(f"Student {student_id} is not registered.")
+
+        def source(frame: str) -> str:
+            file = app.config["DATA_DIR"] / "frames" / frame
+            if student_id and file.exists():
+                return "data:image/jpeg;base64," + base64.b64encode(file.read_bytes()).decode()
+            return f"frames/{frame}"
+
+        about = [
+            {
+                **student,
+                "sign_ins": len(sign_ins(student["id"])),
+                "days": query(DAYS_SEEN, (student["id"],)),
+                "findings": query("SELECT * FROM detections WHERE student_id = ? ORDER BY id", (student["id"],)),
+            }
+            for student in students
+        ]
+        page = app.config["DATA_DIR"] / (f"report-{student_id}.html" if student_id else "report.html")
+        made = timestamp(datetime.datetime.now())
+        page.write_text(render_template("report.html", students=about, source=source, made=made), encoding="utf-8")
+        click.echo(f"Open {page.resolve()} in a browser.")
 
     return app
 

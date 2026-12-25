@@ -1,5 +1,6 @@
 """Web app tests. A stand-in detector is used, so no model is needed."""
 
+import datetime
 import gc
 import io
 import re
@@ -107,6 +108,34 @@ def client(web, code):
 def other(web):
     """A second student, signed in."""
     return sign_in(web, add(web, "S2", "Ben"), "S2")
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The time that the app reads. Tests move ``clock.moment``."""
+
+    class Clock(datetime.datetime):
+        moment = datetime.datetime(2026, 1, 2, 10, 0, 0)
+
+        @classmethod
+        def now(cls):
+            return cls.moment
+
+        @classmethod
+        def wait(cls, seconds):
+            cls.moment += datetime.timedelta(seconds=seconds)
+
+    monkeypatch.setattr(guardian.datetime, "datetime", Clock)
+    return Clock
+
+
+def report(web, tmp_path, *student_id):
+    """The report that the examiner opens, with runs of spaces and line ends made one space."""
+    result = web.test_cli_runner().invoke(args=["report", *student_id])
+    assert result.exit_code == 0, result.output
+    page = tmp_path / ("report-" + student_id[0] + ".html" if student_id else "report.html")
+    assert str(page) in result.output
+    return " ".join(page.read_text(encoding="utf-8").split())
 
 
 def send(client, data=JPEG):
@@ -309,23 +338,116 @@ def test_the_next_picture_is_checked_after_a_failed_one(client, detector):
     assert send(client).status_code == 200
 
 
-def test_event_time_is_when_the_picture_arrived(web, client, detector, tmp_path, monkeypatch):
-    clock = [guardian.datetime.datetime(2026, 1, 2, 9, 59, 58)]
-
-    class Clock(guardian.datetime.datetime):
-        @classmethod
-        def now(cls):
-            return clock[0]
-
+def test_event_time_is_when_the_picture_arrived(web, client, detector, tmp_path, clock):
     def slow_analyse(image, reference=None):
-        clock[0] += guardian.datetime.timedelta(seconds=5)
+        clock.wait(5)
         return [Finding("Book", 0.9)]
 
-    monkeypatch.setattr(guardian.datetime, "datetime", Clock)
     detector.analyse = slow_analyse
     send(client), send(client)
-    assert rows(web, "SELECT timestamp FROM detections") == [("2026-01-02 10:00:03",)]
-    assert [frame.name for frame in (tmp_path / "frames").iterdir()] == ["S1-20260102-100003-000000.jpg"]
+    assert rows(web, "SELECT timestamp FROM detections") == [("2026-01-02 10:00:05",)]
+    assert [frame.name for frame in (tmp_path / "frames").iterdir()] == ["S1-20260102-100005-000000.jpg"]
+
+
+def test_twenty_short_pauses_add_up_in_the_report(web, client, tmp_path, clock):
+    for number in range(21):
+        send(client, picture(number))
+        clock.wait(29)
+    page = report(web, tmp_path)
+    assert "pictures from 10:00:00 to 10:09:40" in page
+    assert "Not seen for 580 s in 20 gaps" in page and "the longest was 29 s" in page
+
+
+def test_a_frozen_camera_is_time_not_seen(web, client, tmp_path, clock):
+    for number in range(10):
+        send(client, picture(number))
+        clock.wait(2)
+    for _ in range(300):
+        send(client, picture(9))
+        clock.wait(2)
+    send(client, picture(10))
+    page = report(web, tmp_path)
+    assert "Not seen for 602 s in 1 gap" in page and "No findings" in page
+
+
+def test_signing_in_again_does_not_make_a_frozen_picture_new(web, client, code, tmp_path, clock):
+    for _ in range(10):
+        client.environ_base["HTTP_X_SIGN_IN"] = str(try_code(client, code).json["sign_in"])
+        send(client)
+        clock.wait(8)
+    assert len(rows(web, "SELECT * FROM pictures")) == 1
+
+
+def test_an_honest_student_with_a_slow_connection_has_no_gaps(web, client, tmp_path, clock):
+    for number in range(50):
+        send(client, picture(number))
+        clock.wait(9)
+    page = report(web, tmp_path)
+    assert "No gap of more than 10 s" in page and "Not seen for" not in page and "same time" not in page
+
+
+def test_exams_on_two_days_are_reported_apart(web, client, tmp_path, clock):
+    for number in range(4):
+        send(client, picture(number))
+        clock.wait(5 if number % 2 == 0 else 86400)
+    page = report(web, tmp_path)
+    assert "2026-01-02: pictures from 10:00:00 to 10:00:05" in page
+    assert "2026-01-03: pictures from 10:00:05 to 10:00:10" in page and "Not seen for" not in page
+
+
+def test_two_windows_at_once_are_in_the_report(web, code, tmp_path, clock):
+    first, second = sign_in(web, code), sign_in(web, code)
+    for number, page in enumerate((first, second, first, second)):
+        send(page, picture(number))
+        clock.wait(2)
+    page = report(web, tmp_path)
+    assert "Signed in 2 times" in page and "more than one window or device at the same time" in page
+
+
+def test_moving_to_another_computer_is_not_two_at_once(web, code, tmp_path, clock):
+    first, second = sign_in(web, code), sign_in(web, code)
+    for number, page in enumerate((first, first, second, second)):
+        send(page, picture(number))
+        clock.wait(2)
+    page = report(web, tmp_path)
+    assert "Signed in 2 times" in page and "same time" not in page
+
+
+def test_the_report_lists_every_student_and_shows_the_pictures(web, client, detector, tmp_path):
+    add(web, "S2", "<script>alert(1)</script>")
+    detector.findings = [Finding("Cell phone", 0.9)]
+    send(client), send(client)
+    page = report(web, tmp_path)
+    frame = next((tmp_path / "frames").iterdir()).name
+    assert f'src="frames/{frame}"' in page and "Cell phone, confidence 0.9" in page
+    assert page.index("not proof") < page.index("Asha Rao") < page.index("&lt;script&gt;") < page.index("Never signed in")
+    assert "<script>" not in page
+
+
+def test_one_students_copy_holds_its_own_pictures_and_nobody_else(web, client, other, detector, tmp_path):
+    detector.findings = [Finding("Book", 0.9)]
+    send(client), send(client), send(other), send(other)
+    page = report(web, tmp_path, "S1")
+    assert "Asha Rao" in page and "Ben" not in page
+    assert page.count("data:image/jpeg;base64,/9j/") == 1 and "frames/" not in page
+    assert web.test_cli_runner().invoke(args=["report", "S9"]).exit_code != 0
+
+
+def test_the_report_can_be_made_while_the_server_works(web, client, tmp_path):
+    stop, answers = threading.Event(), []
+
+    def keep_sending():
+        while not stop.is_set():
+            answers.append(send(client, picture(len(answers) % 200)).status_code)
+
+    sender = threading.Thread(target=keep_sending)
+    sender.start()
+    code = f"import app; app.create_app({str(tmp_path)!r}).test_cli_runner().invoke(args=['report'], catch_exceptions=False)"
+    for _ in range(3):  # each in a process of its own, as when the examiner types the command
+        subprocess.run([sys.executable, "-c", code], check=True, cwd=Path(guardian.__file__).parent)
+    stop.set()
+    sender.join()
+    assert set(answers) == {200} and "Asha Rao" in (tmp_path / "report.html").read_text(encoding="utf-8")
 
 
 def test_a_student_cannot_hide_a_phone_by_raising_the_threshold(web, client, detector):

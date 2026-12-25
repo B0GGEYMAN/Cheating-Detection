@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Guardian - Report</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 800px; margin: 20px auto; padding: 0 20px; line-height: 1.4; }
+    h2 { margin-top: 40px; border-top: 1px solid #ccc; padding-top: 20px; }
+    .first { font-weight: bold; border-left: 4px solid #2e7d32; padding-left: 12px; }
+    figure { margin: 20px 0; }
+    img { max-width: 100%; }
+  </style>
+</head>
+<body>
+<h1>AI Guardian report</h1>
+<p class="first">A finding is not proof of cheating. The software makes mistakes. Look at the picture and talk to the
+student before you decide anything.</p>
+<p>Made {{ made }}. "Not seen" means that no new picture came: the page was closed, the camera stopped or kept sending
+the same picture, or the network or this server was slow. It is a fact, not a finding.</p>
+
+{% for student in students %}
+<h2>{{ student.name }} ({{ student.id }})</h2>
+<p>{{ student.email }}</p>
+{% if student.sign_ins %}
+<p>Signed in {{ student.sign_ins }} time{{ "" if student.sign_ins == 1 else "s" }}. Opening the page again counts too.
+{{ "" if student.days else "No picture came." }}</p>
+{% elif not student.days %}
+<p>Never signed in.</p>
+{% endif %}
+{% if student.days %}
+<ul>
+  {% for day in student.days %}
+  <li>{{ day.day }}: pictures from {{ day.first }} to {{ day.last }}.
+    {% if day.gaps %}
+    Not seen for {{ day.unseen | round | int }} s in {{ day.gaps }} gap{{ "" if day.gaps == 1 else "s" }} of more than
+    10 s; the longest was {{ day.longest | round | int }} s.
+    {% else %}
+    No gap of more than 10 s.
+    {% endif %}
+    {% if day.several %}Pictures came from more than one window or device at the same time.{% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% for finding in student.findings %}
+<figure>
+  <img src="{{ source(finding.frame_path) }}" alt="Picture from the camera" loading="lazy" />
+  <figcaption>{{ finding.timestamp }}: {{ finding.label }}, confidence {{ finding.confidence }}</figcaption>
+</figure>
+{% else %}
+<p>No findings.</p>
+{% endfor %}
+{% endfor %}
+</body>
+</html>

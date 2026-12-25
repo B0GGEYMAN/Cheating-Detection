@@ -26,6 +26,16 @@ The page sends one picture every 2 seconds. A finding is logged when its confide
 
 "In a row" is counted for each sign-in, so clean pictures from a second window cannot interrupt the count of the first. A student can always sign in again. The newest three sign-ins stay active and a fourth ends the oldest, so one student has at most three pictures waiting to be checked.
 
+## The report
+
+`flask report` lists every registered student, also those who never signed in:
+
+- **Findings** with their pictures. A finding is not proof. Talk to the student first.
+- **When the student was seen**, for each day: the first and the last picture, and how long no new picture came, counting gaps of more than 10 seconds. A closed page, a stopped camera, a camera that keeps sending the same picture, a slow network and a busy server all look the same here. It is a fact and not a finding.
+- **Sign-ins:** how many, and whether pictures came from more than one window or device at the same time.
+
+A gap over midnight is not counted, because each day stands alone.
+
 ## Setup
 
 You need Python 3.11 to 3.13, plus CMake and a C++ compiler, because `face_recognition` compiles dlib. That step can take several minutes.
@@ -49,6 +59,8 @@ Open <http://127.0.0.1:5000>, enter the ID and the code and allow the camera. Th
 |---|---|
 | `flask add-student ID NAME EMAIL [--photo FILE]` | registers a student and prints the access code. For an ID that exists it replaces the email, the photo and the code, but only if the name is the same |
 | `flask new-code ID` | replaces a lost or shared code. Whoever signed in with the old one has to sign in again |
+| `flask report` | writes `dataset/report.html` about all students, for the examiner to open in a browser. It works while the server runs, and only on the computer with `dataset/` |
+| `flask report ID` | writes `dataset/report-ID.html` about one student. The pictures are inside the file, so it can be given to the student |
 
 Students from a version without access codes stay registered, but each needs `flask new-code ID` once.
 
@@ -69,6 +81,7 @@ Set these as environment variables.
 app.py                 web server, database and email alerts
 detector.py            EfficientDet, face matching and head direction
 templates/index.html   the page the student sees
+templates/report.html  the report for the examiner
 tests/                 pytest suite
 dataset/               created on first run: database, photos and saved pictures
 ```
