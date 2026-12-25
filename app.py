@@ -28,7 +28,9 @@ DEFAULT_THRESHOLD = 0.7
 MAX_FRAME_PIXELS = 1920 * 1080  # the page sends about 640 x 480; bigger ones hold up the models
 CONFIRM_FRAMES = 2  # a finding must appear in this many frames in a row before it is logged
 REPEAT_AFTER = 30  # seconds before the same finding is logged again
-MAX_GAP = 30  # seconds without a frame after which "in a row" starts again
+# Seconds without a frame after which "in a row" starts again. A crowded server can take a minute or more
+# between two pictures of one student; after five minutes it is a new sitting.
+MAX_GAP = 300
 MAX_FAILURES = 5  # wrong sign-ins for one student id
 FAILURE_WINDOW = 60  # seconds in which they are counted
 STUDENT_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")

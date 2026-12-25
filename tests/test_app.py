@@ -377,3 +377,9 @@ def test_a_half_dark_picture_does_not_restart_the_count():
     findings = [[Finding("Picture too dark", 1.0)], [Finding("No face visible", 1.0)]]
     logged = [events.update(findings[i % 2], 2 * i) for i in range(60)]
     assert sum(map(len, logged)) == 4  # two minutes, once every 30 seconds
+
+
+def test_a_phone_is_logged_when_pictures_are_checked_slowly():
+    events, phone = guardian.EventFilter(), [Finding("Cell phone", 0.9)]
+    assert events.update(phone, 0) == []
+    assert events.update(phone, 31) == phone
