@@ -370,3 +370,10 @@ def test_event_filter_does_not_join_findings_far_apart():
     assert events.update(phone, 0) == []
     assert events.update(phone, 3600) == []
     assert events.update(phone, 3602) == phone
+
+
+def test_a_half_dark_picture_does_not_restart_the_count():
+    events = guardian.EventFilter()
+    findings = [[Finding("Picture too dark", 1.0)], [Finding("No face visible", 1.0)]]
+    logged = [events.update(findings[i % 2], 2 * i) for i in range(60)]
+    assert sum(map(len, logged)) == 4  # two minutes, once every 30 seconds

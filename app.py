@@ -45,6 +45,11 @@ CREATE TABLE IF NOT EXISTS detections (
 """
 
 
+def streak_name(finding) -> str:
+    """Both of these labels mean that no face was found, so dim light may switch between them freely."""
+    return "No face visible" if finding.label == "Picture too dark" else finding.label
+
+
 class EventFilter:
     """Turns findings from single frames into events: confirmed first, then not repeated too often."""
 
@@ -57,13 +62,13 @@ class EventFilter:
         if now - self.last_frame > MAX_GAP:
             self.streaks = {}
         self.last_frame = now
-        self.streaks = {f.label: self.streaks.get(f.label, 0) + 1 for f in findings}
+        self.streaks = {name: self.streaks.get(name, 0) + 1 for name in map(streak_name, findings)}
         events = [
             f for f in findings
-            if self.streaks[f.label] >= CONFIRM_FRAMES
-            and now - self.logged_at.get(f.label, -math.inf) >= REPEAT_AFTER
+            if self.streaks[streak_name(f)] >= CONFIRM_FRAMES
+            and now - self.logged_at.get(streak_name(f), -math.inf) >= REPEAT_AFTER
         ]
-        self.logged_at.update({f.label: now for f in events})
+        self.logged_at.update({streak_name(f): now for f in events})
         return events
 
 
