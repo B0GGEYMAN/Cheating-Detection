@@ -38,7 +38,7 @@ A gap over midnight is not counted, because each day stands alone.
 
 ## Setup
 
-You need Python 3.11 to 3.13, plus CMake and a C++ compiler, because `face_recognition` compiles dlib. That step can take several minutes.
+You need Python 3.11 to 3.13, plus CMake and a C++ compiler, because `face_recognition` compiles dlib. That step can take several minutes. Macs with an Intel processor cannot run it, because PyTorch no longer supports them.
 
 ```bash
 python -m venv .venv
