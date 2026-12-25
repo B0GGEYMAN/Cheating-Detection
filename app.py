@@ -22,6 +22,7 @@ from flask import Flask, current_app, jsonify, render_template, request, session
 DEFAULT_THRESHOLD = 0.7
 CONFIRM_FRAMES = 2  # a finding must appear in this many frames in a row before it is logged
 REPEAT_AFTER = 30  # seconds before the same finding is logged again
+MAX_GAP = 30  # seconds without a frame after which "in a row" starts again
 STUDENT_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")
 
 SCHEMA = """
@@ -42,8 +43,12 @@ class EventFilter:
     def __init__(self):
         self.streaks: dict[str, int] = {}
         self.logged_at: dict[str, float] = {}
+        self.last_frame = -math.inf
 
     def update(self, findings: list, now: float) -> list:
+        if now - self.last_frame > MAX_GAP:
+            self.streaks = {}
+        self.last_frame = now
         self.streaks = {f.label: self.streaks.get(f.label, 0) + 1 for f in findings}
         events = [
             f for f in findings
@@ -149,7 +154,6 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
             log_event("Failed student verification")
             return jsonify(message="These details do not match a registered student."), 403
         session["student_id"] = given[0]
-        monitors[given[0]] = Monitor()
         log_event(f"Student {given[0]} verified")
         return jsonify(message=f"Verified. Good luck, {rows[0]['name']}.")
 

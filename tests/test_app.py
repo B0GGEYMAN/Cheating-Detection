@@ -84,6 +84,14 @@ def test_event_is_confirmed_logged_once_and_saved(client, detector, tmp_path):
     assert len(list((tmp_path / "frames").iterdir())) == 1
 
 
+def test_verifying_again_does_not_reset_what_was_seen(client, detector):
+    detector.findings = [Finding("Cell phone", 0.9)]
+    for _ in range(6):
+        client.post("/verify_student", json=ASHA)
+        send(client)
+    assert labels(client) == ["Cell phone"]
+
+
 def test_threshold_decides_what_counts(client, detector):
     client.post("/verify_student", json=ASHA)
     detector.findings = [Finding("Book", 0.6)]
@@ -160,3 +168,10 @@ def test_letterbox_keeps_the_shape():
     out = letterbox(np.full((240, 320, 3), 255, np.uint8))
     assert out.shape == (512, 512, 3) and out.dtype == np.float32
     assert out[383, 511].min() > 0 and not out[384:].any()
+
+
+def test_event_filter_does_not_join_findings_far_apart():
+    events, phone = guardian.EventFilter(), [Finding("Cell phone", 0.9)]
+    assert events.update(phone, 0) == []
+    assert events.update(phone, 3600) == []
+    assert events.update(phone, 3602) == phone
