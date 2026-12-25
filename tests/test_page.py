@@ -86,7 +86,7 @@ def test_second_click_during_the_camera_prompt_starts_one_camera(page, detector)
     verify(page)
     page.wait_for_timeout(200)
     verify(page)
-    status(page, "Your camera is working")
+    status(page, "Your pictures are being checked")
     page.wait_for_timeout(500)
     assert page.evaluate("cameras.length") == 1
     assert 3 <= pictures_sent_in_two_seconds(page, detector) <= 10
@@ -94,7 +94,7 @@ def test_second_click_during_the_camera_prompt_starts_one_camera(page, detector)
 
 def test_restarting_a_dropped_camera_does_not_double_the_pictures(page, detector):
     verify(page)
-    status(page, "Your camera is working")
+    status(page, "Your pictures are being checked")
     analyse, detector.analyse = detector.analyse, lambda *args: time.sleep(1) or []
     page.wait_for_timeout(500)  # a picture is being checked when the camera drops
     page.evaluate("cameras[0].stop(); cameras[0].dispatchEvent(new Event('ended'))")
@@ -102,24 +102,24 @@ def test_restarting_a_dropped_camera_does_not_double_the_pictures(page, detector
     verify(page)
     page.wait_for_function("cameras.length == 2")
     detector.analyse = analyse
-    status(page, "Your camera is working")
+    status(page, "Your pictures are being checked")
     assert 3 <= pictures_sent_in_two_seconds(page, detector) <= 10
 
 
 def test_lost_and_silent_server_are_explained_and_recovered_from(page):
     verify(page)
-    status(page, "Your camera is working")
+    status(page, "Your pictures are being checked")
     page.route("**/analyze_frame", lambda route: route.abort())
     status(page, "The last picture was not checked: The server could not be reached.")
     page.unroute("**/analyze_frame")
-    status(page, "Your camera is working")
+    status(page, "Your pictures are being checked")
     page.route("**/analyze_frame", lambda route: None)  # never answers
     status(page, "The last picture was not checked: The server could not be reached.")
 
 
 def test_an_unchanged_status_is_not_announced_again(page, detector):
     verify(page)
-    status(page, "Your camera is working")
+    status(page, "Your pictures are being checked")
     page.evaluate(
         "window.changes = 0; new MutationObserver(() => changes++)"
         ".observe(document.getElementById('status'), { childList: true })"
@@ -130,7 +130,7 @@ def test_an_unchanged_status_is_not_announced_again(page, detector):
 
 def test_page_fits_a_small_phone(page):
     verify(page)
-    status(page, "Your camera is working")
+    status(page, "Your pictures are being checked")
     assert page.evaluate("document.documentElement.scrollWidth") == 320
     # The form is as wide as the space inside the white box; nothing may stick out of it.
     sticking_out = page.evaluate(
@@ -149,16 +149,38 @@ def test_an_unanswered_camera_prompt_says_what_to_do(page):
 def test_a_browser_without_abort_signal_timeout_works(page):
     page.evaluate("AbortSignal.timeout = undefined")
     verify(page)
-    status(page, "Your camera is working")
+    status(page, "Your pictures are being checked")
 
 
 def test_the_page_does_not_tell_a_cheater_what_was_noticed(page, detector):
     verify(page)
-    status(page, "Your camera is working")
+    status(page, "Your pictures are being checked")
     detector.findings = [Finding("Cell phone", 0.9)]
     assert pictures_sent_in_two_seconds(page, detector) >= 3
-    assert page.locator("#status").inner_text() == "Your camera is working."
+    assert page.locator("#status").inner_text() == "Your pictures are being checked."
     detector.findings = [Finding("Cell phone", 0.9), Finding("No face visible", 1.0)]
     status(page, "Your face is not visible")
     detector.findings = [Finding("Picture too dark", 1.0)]
     status(page, "too dark")
+
+
+def test_a_stopped_camera_is_not_shown_as_watching(page, detector):
+    verify(page)
+    status(page, "Your pictures are being checked")
+    detector.analyse = lambda *args: time.sleep(0.5) or []
+    page.wait_for_timeout(300)  # a picture is being checked when the camera is unplugged
+    page.evaluate("cameras[0].stop(); cameras[0].dispatchEvent(new Event('ended'))")
+    status(page, "The camera stopped")
+    page.wait_for_timeout(1000)  # its answer must not bring the old message back
+    assert "The camera stopped" in page.locator("#status").inner_text()
+    assert not page.locator("#videoStream").is_visible()  # it would show the last picture for ever
+    verify(page)
+    status(page, "Your pictures are being checked")
+    assert page.locator("#videoStream").is_visible()
+
+
+def test_a_paused_camera_is_not_shown_as_working(page):
+    verify(page)
+    status(page, "Your pictures are being checked")
+    page.evaluate("Object.defineProperty(cameras[0], 'muted', { value: true })")  # as a switch on the laptop does
+    status(page, "Your camera sends no picture")

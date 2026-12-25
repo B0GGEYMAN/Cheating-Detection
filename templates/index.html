@@ -167,6 +167,7 @@
     }
     const track = video.srcObject.getVideoTracks()[0];
     track.addEventListener('ended', () => {
+      video.hidden = true; // it would keep showing the last picture
       show('status', 'The camera stopped. Verify again to restart it.', false);
     });
     show('status', 'Checking the first picture. This can take a while.', true);
@@ -184,7 +185,9 @@
         const picture = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85));
         const { problem } = await post('/analyze_frame', picture, 'image/jpeg');
         if (track.readyState === 'live') {
-          show('status', ADVICE[problem] ?? 'Your camera is working.', !problem);
+          // A switch on the laptop or the browser can pause a camera without ending it.
+          const advice = track.muted ? 'Your camera sends no picture. Turn it on again.' : ADVICE[problem];
+          show('status', advice ?? 'Your pictures are being checked.', !advice);
         }
       } catch (error) {
         if (track.readyState === 'live') show('status', `The last picture was not checked: ${error.message}`, false);
