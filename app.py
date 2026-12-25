@@ -168,7 +168,9 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         now = time.monotonic()
         with sign_in_lock:
             failures[:] = [(who, when) for who, when in failures if now - when < FAILURE_WINDOW]
-            if sum(who == student_id for who, _ in failures) >= MAX_FAILURES:
+            tries = sum(who == student_id for who, _ in failures)
+            # A student who is already signed in may always restart a dropped camera.
+            if tries >= MAX_FAILURES and session.get("student_id") != student_id:
                 return jsonify(message="Too many wrong attempts. Wait a minute, then try again."), 429
             rows = query("SELECT * FROM students WHERE id = ?", (student_id,))
             if not rows or [v.casefold() for v in given] != [rows[0][k].casefold() for k in ("name", "email")]:

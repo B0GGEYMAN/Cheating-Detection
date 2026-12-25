@@ -76,6 +76,15 @@ def test_verification(client):
         assert client.post("/verify_student", json=wrong).status_code == 403
 
 
+def test_wrong_guesses_do_not_stop_a_signed_in_student_from_restarting(web, client):
+    client.post("/verify_student", json=ASHA)
+    stranger = web.test_client()
+    for _ in range(guardian.MAX_FAILURES):
+        stranger.post("/verify_student", json=ASHA | {"student_name": "?"})
+    assert stranger.post("/verify_student", json=ASHA).status_code == 429
+    assert client.post("/verify_student", json=ASHA).status_code == 200
+
+
 @pytest.mark.parametrize("student_id", ["\ud800", "S1\0", "x" * 100_000, ["S1"], None, 1e400])
 def test_strange_student_ids_are_refused(client, student_id):
     assert client.post("/verify_student", json=ASHA | {"student_id": student_id}).status_code == 403
