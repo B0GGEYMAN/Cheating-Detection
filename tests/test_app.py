@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import cv2
@@ -94,6 +95,28 @@ def test_verifying_again_does_not_reset_what_was_seen(client, detector):
         client.post("/verify_student", json=ASHA)
         send(client)
     assert labels(client) == ["Cell phone"]
+
+
+def test_a_student_has_one_picture_checked_at_a_time(web, client, other, detector):
+    client.post("/verify_student", json=ASHA)
+    started, release = threading.Event(), threading.Event()
+
+    def slow_analyse(image, reference=None):
+        started.set()
+        release.wait(5)
+        return []
+
+    detector.analyse = slow_analyse
+    answers = []
+    first = threading.Thread(target=lambda: answers.append(send(client).status_code))
+    first.start()
+    assert started.wait(5)
+    second_tab = web.test_client()
+    assert second_tab.post("/verify_student", json=ASHA).status_code == 200  # does not wait for the models
+    assert send(second_tab).status_code == 429
+    release.set()
+    first.join()
+    assert answers == [200] and send(second_tab).status_code == 200
 
 
 def test_threshold_decides_what_counts(client, detector):

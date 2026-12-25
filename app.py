@@ -70,6 +70,7 @@ class Monitor:
     def __init__(self):
         self.threshold = DEFAULT_THRESHOLD
         self.events = EventFilter()
+        self.checking = threading.Lock()  # held while one of the student's pictures is checked
 
 
 def query(sql: str, args: tuple = ()) -> list[sqlite3.Row]:
@@ -135,7 +136,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
     with closing(sqlite3.connect(app.config["DATA_DIR"] / "proctoring.db")) as db, db:
         db.executescript(SCHEMA)
 
-    lock = threading.Lock()  # guards everything in ``state`` and the models
+    lock = threading.Lock()  # guards ``state``: the models check one picture at a time
     state = {"detector": detector, "faces": {}}
     monitors: dict[str, Monitor] = {}  # by student id
 
@@ -185,19 +186,24 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         student_id = session.get("student_id")
         if not student_id:
             return jsonify(message="Verify the student first."), 401
-        image = read_image(request.get_data())
-        if image is None:
-            return jsonify(message="That is not an image."), 400
-        if image.shape[0] * image.shape[1] > MAX_FRAME_PIXELS:
-            return jsonify(message="That picture is too large."), 400
-
         monitor = monitors.setdefault(student_id, Monitor())
-        with lock:
-            if state["detector"] is None:
-                state["detector"] = load_detector()
-            findings = state["detector"].analyse(image, reference_face(student_id))
+        # Refused, not queued: otherwise one student's pictures could pile up and delay everyone's.
+        if not monitor.checking.acquire(blocking=False):
+            return jsonify(message="Your last picture is still being checked."), 429
+        try:
+            image = read_image(request.get_data())
+            if image is None:
+                return jsonify(message="That is not an image."), 400
+            if image.shape[0] * image.shape[1] > MAX_FRAME_PIXELS:
+                return jsonify(message="That picture is too large."), 400
+            with lock:
+                if state["detector"] is None:
+                    state["detector"] = load_detector()
+                findings = state["detector"].analyse(image, reference_face(student_id))
             findings = [f for f in findings if f.confidence >= monitor.threshold]
             events = monitor.events.update(findings, time.monotonic())
+        finally:
+            monitor.checking.release()
 
         if events:
             name = f"{student_id}-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}.jpg"
