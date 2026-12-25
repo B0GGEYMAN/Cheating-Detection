@@ -64,6 +64,10 @@
     }
 
     .notice { font-size: 14px; color: #444; }
+    .notice ul { padding-left: 20px; }
+    .notice li { margin-bottom: 6px; }
+    .agree { display: block; margin: 15px 0; }
+    .agree input { width: auto; margin: 0 5px 0 0; }
     .error { color: #b71c1c; }
     .ok { color: #2e7d32; }
 
@@ -87,10 +91,24 @@
     <input type="text" id="studentId" autocomplete="off" autocapitalize="none" spellcheck="false" required />
     <label for="accessCode">Access code (from your examiner)</label>
     <input type="text" id="accessCode" autocomplete="off" autocapitalize="none" spellcheck="false" required />
-    <p class="notice">
-      Verifying starts your camera. A picture is checked every 2 seconds, and pictures of anything
-      unusual are saved for the examiner to review.
-    </p>
+    <div class="notice">
+      <p><strong>Before your camera starts</strong></p>
+      <ul>
+        <li>While this page is open, it sends a picture from your camera every 2 seconds. A program looks for a phone,
+          a book, another person, a face that is missing, turned away or not yours, and a picture that is too dark.</li>
+        <li>It saves the pictures in which it noticed something, the time of every picture and the times you signed
+          in. Your ID, name, email and photo were saved when you were registered.</li>
+        <li>Your examiner can see all of this. This page tells you only when your face is not visible or the picture
+          is too dark.</li>
+        <li>Pictures and times are kept for {{ keep_days }} days and deleted the next time the program starts. Your
+          registration stays until your examiner deletes it.</li>
+        <li>The program makes mistakes. Thinking, reading or poor light can look like cheating to it. What it notices
+          is not proof. You can ask your examiner to show it to you.</li>
+        <li>If you cannot or do not want to be watched by a camera, ask your examiner for another arrangement.</li>
+      </ul>
+      <label class="agree"><input type="checkbox" id="agree" required /> I have read this and agree that my camera is
+        watched during the exam.</label>
+    </div>
     <button type="submit">Verify and start camera</button>
     <p id="verifyMessage" role="status"></p>
   </form>

@@ -61,6 +61,7 @@ def page(browser, tmp_path, detector):
     page.goto(f"http://127.0.0.1:{server.server_port}")
     page.get_by_label("Student ID").fill("S1")
     page.get_by_label("Access code").fill(code)
+    page.get_by_role("checkbox").check()
     yield page
     page.close()
     server.shutdown()
@@ -184,3 +185,13 @@ def test_a_paused_camera_is_not_shown_as_working(page):
     status(page, "Your pictures are being checked")
     page.evaluate("Object.defineProperty(cameras[0], 'muted', { value: true })")  # as a switch on the laptop does
     status(page, "Your camera sends no picture")
+
+
+def test_the_camera_does_not_start_before_the_student_agrees(page):
+    page.get_by_role("checkbox").uncheck()
+    verify(page)
+    page.wait_for_timeout(500)
+    assert page.evaluate("cameras.length") == 0 and page.locator("#verifyMessage").inner_text() == ""
+    page.get_by_role("checkbox").check()
+    verify(page)
+    status(page, "Your pictures are being checked")

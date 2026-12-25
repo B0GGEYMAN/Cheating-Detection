@@ -8,7 +8,6 @@ import math
 import os
 import re
 import secrets
-import shutil
 import smtplib
 import sqlite3
 import ssl
@@ -136,6 +135,20 @@ def give_new_code(student_id: str) -> None:
     click.echo(f"Access code for {student_id}: {code[:4]}-{code[4:8]}-{code[8:]} (it is not shown again)")
 
 
+def delete_data(value: str, detections: str, **others: str) -> None:
+    """Delete the rows that match a condition, the pictures they name, and the reports, which may show both."""
+    data_dir = current_app.config["DATA_DIR"]
+    with closing(sqlite3.connect(data_dir / "proctoring.db")) as db, db:
+        db.execute("PRAGMA secure_delete = ON")  # or deleted text could still be found in the file
+        for (frame,) in db.execute(f"DELETE FROM detections WHERE {detections} RETURNING frame_path", (value,)).fetchall():
+            (data_dir / "frames" / frame).unlink(missing_ok=True)
+        for table, condition in others.items():
+            db.execute(f"DELETE FROM {table} WHERE {condition}", (value,))
+        if db.total_changes:
+            for page in data_dir.glob("report*.html"):
+                page.unlink()
+
+
 def sign_ins(student_id: str, limit: int = -1) -> list[int]:
     """The numbers of the student's sign-ins, newest first. Each sign-in is one row in ``logs``."""
     event = f"Student {student_id} verified"
@@ -170,6 +183,10 @@ def read_image(data: bytes) -> np.ndarray | None:
     return None if image is None else cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
 
+def jpeg(rgb: np.ndarray) -> bytes:
+    return cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))[1].tobytes()
+
+
 def load_detector():
     from detector import Detector
 
@@ -179,6 +196,7 @@ def load_detector():
 def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
     """Build the app. Tests pass their own ``detector``; otherwise the models load on first use."""
     threshold = setting("THRESHOLD", DEFAULT_THRESHOLD, 0, 1)
+    keep_days = setting("KEEP_DAYS", 30, 1, 3650)
     app = Flask(__name__)
     app.config.update(
         DATA_DIR=Path(data_dir),
@@ -188,22 +206,29 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
     )
     for folder in ("faces", "frames"):
         (app.config["DATA_DIR"] / folder).mkdir(parents=True, exist_ok=True)
+    app.config["DATA_DIR"].chmod(0o700)  # closed to other accounts on this computer; has no effect on Windows
     with closing(sqlite3.connect(app.config["DATA_DIR"] / "proctoring.db")) as db, db:
         db.executescript(SCHEMA)
         if "code" not in [column[1] for column in db.execute("PRAGMA table_info(students)")]:
             db.execute("ALTER TABLE students ADD COLUMN code TEXT NOT NULL DEFAULT ''")  # matches no code
+    with app.app_context():
+        oldest = timestamp(datetime.datetime.now() - datetime.timedelta(days=keep_days))
+        time_shown = "datetime(time, 'unixepoch', 'localtime') < ?"
+        delete_data(oldest, detections="timestamp < ?", logs="timestamp < ?", pictures=time_shown)
 
     lock = threading.Lock()  # guards ``state``: the models check one picture at a time
-    state = {"detector": detector, "faces": {}}
+    state = {"detector": detector, "faces": {}}  # faces by student id and time of the photo
     monitors: dict[int, Monitor] = {}  # by number of the sign-in
 
     def reference_face(student_id: str):
         """The registered face, or None when no photo was added."""
-        if student_id not in state["faces"]:
-            photo = app.config["DATA_DIR"] / "faces" / student_id
-            image = read_image(photo.read_bytes()) if photo.exists() else None
-            state["faces"][student_id] = None if image is None else state["detector"].encode_face(image)
-        return state["faces"][student_id]
+        photo = app.config["DATA_DIR"] / "faces" / student_id
+        if not photo.exists():
+            return None
+        version = student_id, photo.stat().st_mtime_ns  # a replaced photo is read again
+        if version not in state["faces"]:
+            state["faces"][version] = state["detector"].encode_face(read_image(photo.read_bytes()))
+        return state["faces"][version]
 
     def active_sign_in() -> int | None:
         """The number of the sign-in that sent this picture, or None if it has ended.
@@ -216,7 +241,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
 
     @app.get("/")
     def index():
-        return render_template("index.html")
+        return render_template("index.html", keep_days=f"{keep_days:g}")
 
     @app.post("/verify_student")
     def verify_student():
@@ -276,15 +301,14 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
             query("INSERT INTO pictures VALUES (?, ?, ?)", (student_id, sign_in, taken.timestamp()))
         if events:
             name = f"{student_id}-{taken:%Y%m%d-%H%M%S-%f}.jpg"
-            (app.config["DATA_DIR"] / "frames" / name).write_bytes(
-                cv2.imencode(".jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR))[1].tobytes()
-            )
             for event in events:
                 query(
                     "INSERT INTO detections (timestamp, student_id, frame_path, label, confidence)"
                     " VALUES (?, ?, ?, ?, ?)",
                     (timestamp(taken), student_id, name, event.label, round(event.confidence, 2)),
                 )
+            # After its rows, because a picture that no row names would never be deleted.
+            (app.config["DATA_DIR"] / "frames" / name).write_bytes(jpeg(image))
             summary = ", ".join(f"{e.label} ({e.confidence:.2f})" for e in events)
             threading.Thread(
                 target=send_email_alert,
@@ -307,8 +331,9 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
             image = read_image(Path(photo).read_bytes())
             if image is None:
                 raise click.BadParameter("not a readable image of at most 60 megapixels", param_hint="--photo")
+            photo = jpeg(image)  # without what a phone adds, such as the place; the new file is what gets checked
             try:
-                (detector or load_detector()).encode_face(image)
+                (detector or load_detector()).encode_face(read_image(photo))
             except ValueError as error:
                 raise click.BadParameter(str(error), param_hint="--photo") from error
         known = query("SELECT name FROM students WHERE id = ?", (student_id,))
@@ -317,7 +342,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         details = student_id, name.strip(), email.strip()
         query("INSERT OR REPLACE INTO students (id, name, email) VALUES (?, ?, ?)", details)
         if photo:
-            shutil.copyfile(photo, app.config["DATA_DIR"] / "faces" / student_id)
+            (app.config["DATA_DIR"] / "faces" / student_id).write_bytes(photo)
         click.echo(f"Registered {student_id}{'' if photo else ' without a photo, so faces will not be matched'}.")
         give_new_code(student_id)
 
@@ -328,6 +353,17 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         if not query("SELECT 1 FROM students WHERE id = ?", (student_id,)):
             raise click.ClickException(f"Student {student_id} is not registered.")
         give_new_code(student_id)
+
+    @app.cli.command("remove-student")
+    @click.argument("student_id")
+    def remove_student(student_id):
+        """Delete a student and everything stored about them, and all reports."""
+        if not query("SELECT 1 FROM students WHERE id = ?", (student_id,)):
+            raise click.ClickException(f"Student {student_id} is not registered.")
+        (app.config["DATA_DIR"] / "faces" / student_id).unlink(missing_ok=True)
+        one = "student_id = ?"  # GLOB, because LIKE would take the _ in S_1 for any letter
+        delete_data(student_id, detections=one, pictures=one, students="id = ?", logs="event GLOB 'Student ' || ? || ' *'")
+        click.echo(f"Deleted everything about {student_id}. Make a new report with: flask report")
 
     @app.cli.command("report")
     @click.argument("student_id", required=False)

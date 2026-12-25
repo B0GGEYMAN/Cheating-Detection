@@ -61,6 +61,7 @@ Open <http://127.0.0.1:5000>, enter the ID and the code and allow the camera. Th
 | `flask new-code ID` | replaces a lost or shared code. Whoever signed in with the old one has to sign in again |
 | `flask report` | writes `dataset/report.html` about all students, for the examiner to open in a browser. It works while the server runs, and only on the computer with `dataset/` |
 | `flask report ID` | writes `dataset/report-ID.html` about one student. The pictures are inside the file, so it can be given to the student |
+| `flask remove-student ID` | deletes the student, their photo, findings, pictures and times, and all reports, because those may show them. Close the student's page first |
 
 Students from a version without access codes stay registered, but each needs `flask new-code ID` once.
 
@@ -71,9 +72,20 @@ Set these as environment variables.
 | Variable | Meaning |
 |---|---|
 | `THRESHOLD` | how sure the software must be before a finding counts, from 0 to 1; the default is 0.7. A lower value finds more and is wrong more often |
+| `KEEP_DAYS` | days after which findings, saved pictures and times are deleted; the default is 30 |
 | `SECRET_KEY` | keeps students signed in when the server restarts |
 | `EMAIL_HOST`, `ADMIN_EMAIL` | turn on email alerts and say who gets them |
 | `EMAIL_PORT`, `EMAIL_USER`, `EMAIL_PASSWORD` | mail server login; the port defaults to 587 |
+
+### Personal data
+
+`dataset/` holds the students' details and photos, the saved pictures, the database and the reports.
+
+- Before the camera starts, the page says what is recorded, who sees it, for how long, that the software makes mistakes and whom to ask for another arrangement. The student has to tick a box to go on.
+- A registered photo is saved as a new file, so the place and other details that a phone writes into a photo are not kept. A photo registered with an older version still has them until the student is registered again.
+- Data older than `KEEP_DAYS` is deleted each time the server or a `flask` command starts, together with the reports that may show it. **Set the same `KEEP_DAYS` in every terminal:** a command that runs without it deletes everything older than 30 days. Registrations and photos stay until `flask remove-student`.
+- Copies of a report that you moved out of `dataset/` or gave away are yours to delete.
+- On Linux and macOS only your own account can open `dataset/`. On Windows the program cannot set this, so keep the folder in your user folder, which other accounts normally cannot open.
 
 ## Files
 
@@ -83,7 +95,7 @@ detector.py            EfficientDet, face matching and head direction
 templates/index.html   the page the student sees
 templates/report.html  the report for the examiner
 tests/                 pytest suite
-dataset/               created on first run: database, photos and saved pictures
+dataset/               created on first run: database, photos, saved pictures and reports
 ```
 
 ## Tests
@@ -103,5 +115,4 @@ pytest
 - The student's face must be at least about 80 pixels wide in the 640-pixel picture, so they need to sit fairly close.
 - Head direction is a rough guess and does not track the eyes.
 - A photo held up to the camera can pass the face check.
-- `dataset/` holds personal data. Get consent, and delete it when it is no longer needed.
 - The server listens on this computer only. Other computers would need HTTPS, because browsers allow the camera only on secure pages.

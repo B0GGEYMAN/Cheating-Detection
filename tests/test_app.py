@@ -3,6 +3,7 @@
 import datetime
 import gc
 import io
+import os
 import re
 import sqlite3
 import ssl
@@ -524,6 +525,116 @@ def test_photo_is_used_for_matching(web, detector, tmp_path):
     photo.write_bytes(JPEG)
     send(sign_in(web, add(web, "S1", "Asha Rao", "--photo", str(photo))))
     assert detector.references[0] is not None
+
+
+def test_a_registered_photo_is_saved_without_its_metadata(web, tmp_path):
+    secret = b"GPS 28.6 N 77.2 E"
+    details = b"Exif\0\0MM\0*\0\0\0\x08\0\0\0\0\0\0" + secret  # what a phone writes into the file, with no fields
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(JPEG[:2] + b"\xff\xe1" + (len(details) + 2).to_bytes(2, "big") + details + JPEG[2:])
+    add(web, "S1", "Asha Rao", "--photo", str(photo))
+    saved = (tmp_path / "faces" / "S1").read_bytes()
+    assert secret in photo.read_bytes() and secret not in saved and b"Exif" not in saved
+    assert guardian.read_image(saved).shape == (48, 64, 3)
+
+
+def test_the_saved_photo_is_the_one_that_was_checked(web, detector, tmp_path):
+    checked = []
+    detector.encode_face = lambda image: checked.append(image) or np.ones(128)
+    photo = tmp_path / "photo.png"
+    photo.write_bytes(cv2.imencode(".png", np.random.default_rng(1).integers(0, 255, (48, 64, 3), np.uint8))[1].tobytes())
+    add(web, "S1", "Asha Rao", "--photo", str(photo))
+    assert (checked[0] == guardian.read_image((tmp_path / "faces" / "S1").read_bytes())).all()
+
+
+def test_a_replaced_photo_is_used_without_a_restart(web, detector, tmp_path):
+    detector.encode_face = lambda image: image.mean()
+    for brightness in (50, 200):
+        photo = tmp_path / "photo.jpg"
+        photo.write_bytes(picture(brightness))
+        send(sign_in(web, add(web, "S1", "Asha Rao", "--photo", str(photo))), picture(brightness))
+    assert [round(reference) for reference in detector.references] == [50, 200]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="chmod has no effect on Windows")
+def test_other_accounts_on_the_computer_cannot_open_the_data(tmp_path):
+    (tmp_path / "dataset").mkdir(mode=0o755)
+    guardian.create_app(tmp_path / "dataset")
+    assert (tmp_path / "dataset").stat().st_mode & 0o777 == 0o700
+
+
+def everything_in(folder):
+    """The content of all files, and their names."""
+    return b"\n".join(str(file).encode() + file.read_bytes() for file in folder.rglob("*") if file.is_file())
+
+
+def test_old_data_is_deleted_at_the_start(tmp_path, detector, clock, monkeypatch):
+    web = guardian.create_app(tmp_path, detector)
+    code = add(web)
+    detector.findings = [Finding("Book", 0.9)]
+    page = sign_in(web, code)
+    send(page), send(page)
+    clock.wait(20 * 86400)
+    page = sign_in(web, code)
+    send(page, picture(1)), send(page, picture(2))
+    report(web, tmp_path), report(web, tmp_path, "S1")
+    guardian.create_app(tmp_path, detector)
+    assert len(list((tmp_path / "frames").iterdir())) == 2 and (tmp_path / "report.html").exists()  # nothing is old yet
+    clock.wait(11 * 86400)
+    monkeypatch.setenv("KEEP_DAYS", "40")
+    guardian.create_app(tmp_path, detector)
+    assert len(list((tmp_path / "frames").iterdir())) == 2
+    monkeypatch.setenv("KEEP_DAYS", "30")
+    web = guardian.create_app(tmp_path, detector)
+    assert [frame.name[:11] for frame in (tmp_path / "frames").iterdir()] == ["S1-20260122"]
+    for table in ("detections", "logs"):
+        assert [when[:10] for (when,) in rows(web, f"SELECT timestamp FROM {table}")] == ["2026-01-22"]
+    assert len(rows(web, "SELECT * FROM pictures")) == 2
+    assert not list(tmp_path.glob("report*.html"))  # they showed the deleted finding
+    assert rows(web, "SELECT id FROM students") == [("S1",)]
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "soon", "nan", "1e9"])
+def test_a_wrong_keep_days_deletes_nothing(web, client, tmp_path, monkeypatch, value):
+    monkeypatch.setenv("KEEP_DAYS", value)
+    with pytest.raises(SystemExit, match="KEEP_DAYS must be a number from 1 to 3650"):
+        guardian.create_app(tmp_path)
+    assert len(rows(web, "SELECT * FROM logs")) == 1
+
+
+def test_removing_a_student_leaves_nothing_about_them(web, detector, tmp_path):
+    detector.findings = [Finding("Book", 0.9)]
+    photo = tmp_path.parent / f"{tmp_path.name}.jpg"
+    photo.write_bytes(JPEG)
+    students = {"S_1": "Asha Rao", "SA1": "Ben", "S_1-2": "Chi"}  # ids that a careless search would mix up
+    pages = {who: sign_in(web, add(web, who, name, "--photo", str(photo)), who) for who, name in students.items()}
+    for who, page in pages.items():
+        send(page), send(page)
+        report(web, tmp_path, who)
+    report(web, tmp_path)
+    assert web.test_cli_runner().invoke(args=["remove-student", "S_1"]).exit_code == 0
+    left = everything_in(tmp_path)
+    assert b"Asha" not in left and not re.search(rb"S_1(?!-2)", left)
+    assert not list(tmp_path.glob("report*.html"))  # the page about all students named the removed one
+    for who in ("SA1", "S_1-2"):
+        assert labels(web, who) == ["Book"] and (tmp_path / "faces" / who).exists()
+        assert send(pages[who]).status_code == 200
+        assert "Signed in 1 time." in report(web, tmp_path, who)
+    assert send(pages["S_1"]).status_code == 401  # the server is still running
+
+
+@pytest.mark.parametrize("student_id", ["S9", "../secret_key", "", "%"])
+def test_removing_an_unknown_student_is_an_error(web, client, tmp_path, student_id):
+    before = everything_in(tmp_path)
+    assert web.test_cli_runner().invoke(args=["remove-student", student_id]).exit_code != 0
+    assert everything_in(tmp_path) == before
+
+
+def test_the_page_says_what_is_recorded_and_for_how_long(tmp_path, detector, monkeypatch):
+    monkeypatch.setenv("KEEP_DAYS", "14")
+    page = " ".join(guardian.create_app(tmp_path, detector).test_client().get("/").text.split())
+    for part in ("every 2 seconds", "14 days", "examiner", "makes mistakes", "another arrangement"):
+        assert part in page
 
 
 def test_bad_ids_are_refused(web):
