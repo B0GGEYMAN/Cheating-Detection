@@ -160,7 +160,7 @@
   async function post(url, body, type = 'application/json') {
     let response;
     try {
-      const signal = AbortSignal.timeout(ANSWER_TIMEOUT);
+      const signal = AbortSignal.timeout?.(ANSWER_TIMEOUT); // older browsers go without the limit
       response = await fetch(url, { method: 'POST', headers: { 'Content-Type': type }, body, signal });
     } catch {
       throw new Error('The server could not be reached.');

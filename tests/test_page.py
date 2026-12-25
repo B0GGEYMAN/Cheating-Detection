@@ -138,3 +138,9 @@ def test_an_unanswered_camera_prompt_says_what_to_do(page):
     page.evaluate("window.promptDelay = 100000")
     verify(page)
     status(page, "If nothing happens, reload the page")
+
+
+def test_a_browser_without_abort_signal_timeout_works(page):
+    page.evaluate("AbortSignal.timeout = undefined")
+    verify(page)
+    status(page, "All clear")
