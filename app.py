@@ -14,12 +14,17 @@ from contextlib import closing
 from email.message import EmailMessage
 from pathlib import Path
 
+# A small file can unpack to gigabytes. OpenCV reads this limit when it is imported; 50 million
+# pixels still fits a large phone photo.
+os.environ.setdefault("OPENCV_IO_MAX_IMAGE_PIXELS", "50000000")
+
 import click
 import cv2
 import numpy as np
 from flask import Flask, current_app, jsonify, render_template, request, session
 
 DEFAULT_THRESHOLD = 0.7
+MAX_FRAME_PIXELS = 1920 * 1080  # the page sends about 640 x 480; bigger ones hold up the models
 CONFIRM_FRAMES = 2  # a finding must appear in this many frames in a row before it is logged
 REPEAT_AFTER = 30  # seconds before the same finding is logged again
 MAX_GAP = 30  # seconds without a frame after which "in a row" starts again
@@ -102,8 +107,11 @@ def send_email_alert(subject: str, message: str) -> None:
 
 
 def read_image(data: bytes) -> np.ndarray | None:
-    """Decode a JPEG or PNG to RGB, or None if it is not an image."""
-    image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if data else None
+    """Decode a JPEG or PNG to RGB, or None if it is not an image or is far too large."""
+    try:
+        image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) if data else None
+    except cv2.error:
+        return None
     return None if image is None else cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
 
@@ -180,6 +188,8 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         image = read_image(request.get_data())
         if image is None:
             return jsonify(message="That is not an image."), 400
+        if image.shape[0] * image.shape[1] > MAX_FRAME_PIXELS:
+            return jsonify(message="That picture is too large."), 400
 
         monitor = monitors.setdefault(student_id, Monitor())
         with lock:
@@ -231,7 +241,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         if photo:
             image = read_image(Path(photo).read_bytes())
             if image is None:
-                raise click.BadParameter("not a readable image", param_hint="--photo")
+                raise click.BadParameter("not a readable image of at most 50 megapixels", param_hint="--photo")
             try:
                 (detector or load_detector()).encode_face(image)
             except ValueError as error:

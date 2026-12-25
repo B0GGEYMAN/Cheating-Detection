@@ -1,5 +1,9 @@
 """Web app tests. A stand-in detector is used, so no model is needed."""
 
+import subprocess
+import sys
+from pathlib import Path
+
 import cv2
 import numpy as np
 import pytest
@@ -120,6 +124,22 @@ def test_bad_thresholds_are_refused(client, value):
 def test_bad_frames_are_refused(client, data):
     client.post("/verify_student", json=ASHA)
     assert send(client, data).status_code == 400
+
+
+def test_huge_frames_do_not_reach_the_models(client, detector):
+    client.post("/verify_student", json=ASHA)
+    huge = cv2.imencode(".jpg", np.zeros((3000, 4000, 3), np.uint8))[1].tobytes()
+    assert send(client, huge).status_code == 400
+    assert detector.references == []
+
+
+def test_an_image_that_unpacks_to_too_many_pixels_is_not_decoded():
+    bomb = cv2.imencode(".png", np.zeros((8000, 8000), np.uint8))[1].tobytes()
+    assert len(bomb) < 200_000
+    # OpenCV reads its limit when it is first imported, so this needs a new process.
+    code = "import app, sys; print(app.read_image(sys.stdin.buffer.read()))"
+    run = subprocess.run([sys.executable, "-c", code], input=bomb, capture_output=True, cwd=Path(guardian.__file__).parent)
+    assert run.stdout.strip() == b"None", run.stderr.decode()
 
 
 def test_students_see_only_their_own_events(client, other, detector):
