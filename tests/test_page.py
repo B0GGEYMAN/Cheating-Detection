@@ -1,5 +1,6 @@
 """Runs the page in Chromium with a fake camera. Skipped when Playwright or its browser is not installed."""
 
+import sqlite3
 import threading
 import time
 
@@ -56,14 +57,15 @@ def page(browser, tmp_path, detector):
     code = add(web)
     server = make_server("127.0.0.1", 0, web, threaded=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    page = browser.new_page(viewport={"width": 320, "height": 640})
+    context = browser.new_context(viewport={"width": 320, "height": 640})
+    page = context.new_page()
     page.add_init_script(SETUP)
     page.goto(f"http://127.0.0.1:{server.server_port}")
     page.get_by_label("Student ID").fill("S1")
     page.get_by_label("Access code").fill(code)
     page.get_by_role("checkbox").check()
     yield page
-    page.close()
+    context.close()
     server.shutdown()
     server.server_close()
 
@@ -195,3 +197,42 @@ def test_the_camera_does_not_start_before_the_student_agrees(page):
     page.get_by_role("checkbox").check()
     verify(page)
     status(page, "Your pictures are being checked")
+
+
+def test_two_tabs_of_one_browser_do_not_block_each_other(page, detector):
+    code = page.get_by_label("Access code").input_value()
+    verify(page)
+    status(page, "Your pictures are being checked")
+    second = page.context.new_page()
+    second.add_init_script(SETUP)
+    second.goto(page.url)
+    second.get_by_label("Student ID").fill("S1")
+    second.get_by_label("Access code").fill(code)
+    second.get_by_role("checkbox").check()
+    verify(second)
+    status(second, "Your pictures are being checked")
+    analyse, detector.analyse = detector.analyse, lambda *args: time.sleep(0.05) or analyse(*args)
+    problems = []
+    for tab in (page, second):
+        tab.on("response", lambda answer: answer.ok or problems.append(answer.status))
+    assert pictures_sent_in_two_seconds(page, detector) >= 6
+    assert problems == []
+
+
+def test_a_frozen_camera_sends_the_same_bytes(page, detector, tmp_path):
+    """The report counts a frozen camera as time not seen because its pictures do not differ at all."""
+    page.evaluate("""
+        const canvas = document.createElement('canvas'), pen = canvas.getContext('2d');
+        [canvas.width, canvas.height] = [640, 480];
+        pen.fillStyle = 'teal';
+        pen.fillRect(50, 50, 300, 200);
+        const stream = canvas.captureStream();
+        navigator.mediaDevices.getUserMedia = async () => { setTimeout(() => pen.fillRect(0, 0, 9, 9), 500); return stream; };
+    """)
+    verify(page)
+    status(page, "Your pictures are being checked")
+    page.wait_for_timeout(500)
+    assert pictures_sent_in_two_seconds(page, detector) >= 3
+    with sqlite3.connect(tmp_path / "proctoring.db") as db:
+        assert db.execute("SELECT count(*) FROM pictures").fetchone()[0] <= 2  # before and after the small change
+    db.close()
