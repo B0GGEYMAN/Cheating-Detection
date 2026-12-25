@@ -77,7 +77,6 @@ class Monitor:
     """What the server remembers about one student while it runs."""
 
     def __init__(self):
-        self.threshold = DEFAULT_THRESHOLD
         self.events = EventFilter()
         self.checking = threading.Lock()  # held while one of the student's pictures is checked
 
@@ -91,6 +90,17 @@ def query(sql: str, args: tuple = ()) -> list[sqlite3.Row]:
 
 def timestamp(moment: datetime.datetime) -> str:
     return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def setting(name: str, default: float, low: float, high: float) -> float:
+    """A number from an environment variable. A typing mistake stops the server instead of changing the rules."""
+    try:
+        value = float(os.environ.get(name) or default)
+    except ValueError:
+        value = math.nan  # outside every range
+    if not low <= value <= high:
+        raise SystemExit(f"{name} must be a number from {low} to {high}.")
+    return value
 
 
 def digest(code: str) -> str:
@@ -145,6 +155,7 @@ def load_detector():
 
 def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
     """Build the app. Tests pass their own ``detector``; otherwise the models load on first use."""
+    threshold = setting("THRESHOLD", DEFAULT_THRESHOLD, 0, 1)
     app = Flask(__name__)
     app.config.update(
         DATA_DIR=Path(data_dir),
@@ -178,8 +189,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
 
     @app.get("/")
     def index():
-        monitor = monitors.get(session.get("student_id"))
-        return render_template("index.html", threshold=monitor.threshold if monitor else DEFAULT_THRESHOLD)
+        return render_template("index.html")
 
     @app.post("/verify_student")
     def verify_student():
@@ -191,22 +201,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
             return jsonify(message="This ID and access code do not match. Your examiner can give you a new code."), 403
         session["student_id"], session["code"] = student_id, code
         log_event(f"Student {student_id} verified")
-        threshold = monitors.setdefault(student_id, Monitor()).threshold
-        return jsonify(message=f"Verified. Good luck, {known[0]['name']}.", threshold=threshold)
-
-    @app.post("/set_threshold")
-    def set_threshold():
-        """Change the threshold for the verified student only."""
-        student_id = session.get("student_id")
-        if not student_id:
-            return jsonify(message="Verify the student first."), 401
-        data = request.get_json(silent=True)
-        value = data.get("threshold") if isinstance(data, dict) else None
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
-            return jsonify(message="The threshold must be a number between 0 and 1."), 400
-        monitors.setdefault(student_id, Monitor()).threshold = float(value)
-        log_event(f"Student {student_id} set the threshold to {value}")
-        return jsonify(message=f"Threshold set to {value}.")
+        return jsonify(message=f"Verified. Good luck, {known[0]['name']}.")
 
     @app.post("/analyze_frame")
     def analyze_frame():
@@ -230,7 +225,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
                 if state["detector"] is None:
                     state["detector"] = load_detector()
                 findings = state["detector"].analyse(image, reference_face(student_id))
-            findings = [f for f in findings if f.confidence >= monitor.threshold]
+            findings = [f for f in findings if f.confidence >= threshold]
             events = monitor.events.update(findings, time.monotonic())
         finally:
             monitor.checking.release()

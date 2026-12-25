@@ -149,20 +149,3 @@ def test_a_browser_without_abort_signal_timeout_works(page):
     page.evaluate("AbortSignal.timeout = undefined")
     verify(page)
     status(page, "All clear")
-
-
-def test_the_threshold_box_shows_the_students_own_value_after_a_new_sign_in(page):
-    code = page.get_by_label("Access code").input_value()
-    verify(page)
-    status(page, "All clear")
-    page.locator("#threshold").fill("0.5")
-    page.get_by_role("button", name="Set Threshold").click()
-    page.locator("#thresholdMessage", has_text="0.5").wait_for(timeout=5000)
-    page.context.clear_cookies()
-    page.reload()
-    assert page.locator("#threshold").input_value() == "0.7"
-    page.get_by_label("Student ID").fill("S1")
-    page.get_by_label("Access code").fill(code)
-    verify(page)
-    status(page, "All clear")
-    assert page.locator("#threshold").input_value() == "0.5"

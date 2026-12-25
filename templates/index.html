@@ -79,16 +79,6 @@
       font-size: 14px;
     }
 
-    .threshold-input {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      margin-top: 10px;
-    }
-
-    .threshold-input input { width: 90px; }
-    .threshold-input input, .threshold-input button { margin-bottom: 0; }
-
     .notice { font-size: 14px; color: #444; }
     .error { color: #b71c1c; }
     .ok { color: #2e7d32; }
@@ -99,8 +89,6 @@
       h1 {
         font-size: 20px;
       }
-
-      .threshold-input { flex-wrap: wrap; }
     }
   </style>
 </head>
@@ -126,14 +114,6 @@
   <!-- Live Video Stream -->
   <video id="videoStream" aria-label="Your camera" autoplay muted playsinline hidden></video>
   <p id="status" role="status"></p>
-
-  <!-- Threshold Adjustment -->
-  <div class="threshold-input">
-    <label for="threshold">Threshold:</label>
-    <input type="number" id="threshold" min="0" max="1" step="0.01" value="{{ threshold }}" />
-    <button type="button" id="setThreshold">Set Threshold</button>
-  </div>
-  <p id="thresholdMessage" role="status"></p>
 
   <!-- Event Log -->
   <div class="log-container" id="eventLog" role="region" aria-label="Event log" tabindex="0">
@@ -180,7 +160,6 @@
         access_code: byId('accessCode').value,
       }));
       show('verifyMessage', result.message, true);
-      byId('threshold').value = result.threshold;
       fetchEventLogs();
       if (!cameraIsOn()) await startVideo();
     } catch (error) {
@@ -229,16 +208,6 @@
       await new Promise((resolve) => setTimeout(resolve, FRAME_INTERVAL));
     }
   }
-
-  // Set cheating threshold
-  byId('setThreshold').addEventListener('click', async () => {
-    try {
-      const threshold = byId('threshold').valueAsNumber;
-      show('thresholdMessage', (await post('/set_threshold', JSON.stringify({ threshold }))).message, true);
-    } catch (error) {
-      show('thresholdMessage', error.message, false);
-    }
-  });
 
   // Fetch and display event logs
   async function fetchEventLogs() {

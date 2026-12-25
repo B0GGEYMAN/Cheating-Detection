@@ -56,6 +56,7 @@ Set these as environment variables.
 
 | Variable | Meaning |
 |---|---|
+| `THRESHOLD` | how sure the software must be before a finding counts, from 0 to 1; the default is 0.7. A lower value finds more and is wrong more often |
 | `SECRET_KEY` | keeps students signed in when the server restarts |
 | `EMAIL_HOST`, `ADMIN_EMAIL` | turn on email alerts and say who gets them |
 | `EMAIL_PORT`, `EMAIL_USER`, `EMAIL_PASSWORD` | mail server login; the port defaults to 587 |
@@ -84,7 +85,6 @@ pytest
 - This is a prototype. Its accuracy has not been measured on real exams.
 - A finding is a reason to look at the saved picture, not proof of cheating. Reading, thinking or poor light can trigger one.
 - Wrong access codes are not counted or limited, so nobody can lock a student out. A code has 48 random bits, too many to guess over a network.
-- Students can change their own threshold from the page, which suits a demo but not a real exam. Each change is written to the `logs` table.
 - The student's face must be at least about 80 pixels wide in the 640-pixel picture, so they need to sit fairly close.
 - Head direction is a rough guess and does not track the eyes.
 - A photo held up to the camera can pass the face check.

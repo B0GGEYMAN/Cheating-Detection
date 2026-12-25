@@ -87,8 +87,7 @@ def labels(client):
 
 
 def test_page_loads(client):
-    page = client.get("/").text
-    assert 'value="0.7"' in page and page.rstrip().endswith("</html>")
+    assert client.get("/").text.rstrip().endswith("</html>")
 
 
 def test_knowing_a_classmates_details_is_not_enough_to_sign_in(web, code):
@@ -137,12 +136,6 @@ def test_students_from_an_older_database_need_only_a_new_code(tmp_path, detector
     assert try_code(web.test_client(), "", "OLD").status_code == 403
     result = web.test_cli_runner().invoke(args=["new-code", "OLD"])
     assert send(sign_in(web, re.search(r"\w{4}-\w{4}-\w{4}", result.output)[0], "OLD")).status_code == 200
-
-
-def test_signing_in_returns_the_students_threshold(client, code):
-    assert try_code(client, code).json["threshold"] == guardian.DEFAULT_THRESHOLD
-    client.post("/set_threshold", json={"threshold": 0.5})
-    assert try_code(client, code).json["threshold"] == 0.5
 
 
 @pytest.mark.parametrize("strange", ["\ud800", "S1\0", "x" * 100_000, ["S1"], None, 1e400], ids=range(6))
@@ -240,25 +233,28 @@ def test_event_time_is_when_the_picture_arrived(client, detector, tmp_path, monk
     assert [frame.name for frame in (tmp_path / "frames").iterdir()] == ["S1-20260102-100003-000000.jpg"]
 
 
-def test_threshold_decides_what_counts(client, detector):
+def test_a_student_cannot_hide_a_phone_by_raising_the_threshold(client, detector):
+    client.post("/set_threshold", json={"threshold": 1})
+    detector.findings = [Finding("Cell phone", 0.98)]
+    send(client), send(client)
+    assert labels(client) == ["Cell phone"]
+
+
+def test_the_examiner_sets_the_threshold(tmp_path, detector, monkeypatch):
     detector.findings = [Finding("Book", 0.6)]
-    assert send(client).json == {"findings": []}
-    assert client.post("/set_threshold", json={"threshold": 0.5}).status_code == 200
-    assert len(send(client).json["findings"]) == 1
+    for threshold, logged in (("", []), ("0.5", ["Book"])):  # empty means the default
+        monkeypatch.setenv("THRESHOLD", threshold)
+        web = guardian.create_app(tmp_path / f"at{threshold}", detector)
+        client = sign_in(web, add(web))
+        send(client), send(client)
+        assert labels(client) == logged
 
 
-def test_threshold_is_changed_only_by_the_student_it_applies_to(web, client, other, detector):
-    assert web.test_client().post("/set_threshold", json={"threshold": 1}).status_code == 401
-    assert other.post("/set_threshold", json={"threshold": 1}).status_code == 200
-    assert 'value="1.0"' in other.get("/").text and 'value="0.7"' in client.get("/").text
-    detector.findings = [Finding("Cell phone", 0.9)]
-    assert send(other).json == {"findings": []}
-    assert len(send(client).json["findings"]) == 1
-
-
-@pytest.mark.parametrize("value", [-0.1, 1.1, "0.5", None, True, float("nan")])
-def test_bad_thresholds_are_refused(client, value):
-    assert client.post("/set_threshold", json={"threshold": value}).status_code == 400
+@pytest.mark.parametrize("value", ["-0.1", "1.1", "0,5", "nan", "high"])
+def test_a_wrong_threshold_stops_the_server(tmp_path, monkeypatch, value):
+    monkeypatch.setenv("THRESHOLD", value)
+    with pytest.raises(SystemExit, match="THRESHOLD must be a number from 0 to 1"):
+        guardian.create_app(tmp_path)
 
 
 @pytest.mark.parametrize("data", [b"", b"not an image"])
