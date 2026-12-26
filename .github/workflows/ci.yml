@@ -11,8 +11,8 @@ jobs:
   web:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - run: pip install flask numpy opencv-python-headless pytest
@@ -21,11 +21,11 @@ jobs:
   models:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - run: pip install 'torch<2.8' 'torchvision<0.23' --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install 'torch>=2.13,<2.16' 'torchvision>=0.28,<0.31' --index-url https://download.pytorch.org/whl/cpu
       - run: pip install -r requirements-dev.txt
       # Fail here rather than let the model tests skip themselves.
       - run: python -c "import effdet, face_recognition, skimage"

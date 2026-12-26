@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Guardian - Report</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 800px; margin: 20px auto; padding: 0 20px; line-height: 1.4; }
+    h2 { margin-top: 40px; border-top: 1px solid #ccc; padding-top: 20px; overflow-wrap: anywhere; }
+    .first { font-weight: bold; border-left: 4px solid #2e7d32; padding-left: 12px; }
+    ul { padding-left: 20px; }
+    figure { margin: 20px 0; }
+    img { max-width: 100%; }
+  </style>
+</head>
+<body>
+{% set kept %}Data is kept for {{ keep_days }} days.{% endset %}
+<h1>AI Guardian report</h1>
+<p class="first">A finding is not proof of cheating. The software makes mistakes. Look at the picture and talk to the
+student before you decide anything.</p>
+<p>Made {{ made }}. "Not seen" is the time without a new picture, in gaps of more than 10 seconds, from the first
+sign-in of the day to the last picture. Possible reasons: the page was closed, the camera was not allowed yet, stopped
+or kept sending the same picture, or the network or this server was slow. It is a fact, not a finding.</p>
+
+{% for student, days in students %}
+<h2>{{ student.name }} ({{ student.id }})</h2>
+<p>{{ student.email }}</p>
+{% for date, day in days.items() %}
+<h3>{{ date }}</h3>
+<ul>
+  <li>{% if day.sign_ins %}Signed in at {{ day.sign_ins | join(", ") }}.
+    {% else %}No sign-in is stored for this day.{% endif %}</li>
+  {% if not day.pictures %}
+  <li>No times of pictures are stored for this day. {{ kept }}</li>
+  {% elif day.pictures == 1 %}
+  <li>1 picture, at {{ day.first }}, and none after it.</li>
+  {% else %}
+  <li>{{ day.pictures }} pictures, the first at {{ day.first }} and the last at {{ day.last }}.</li>
+  {% endif %}
+  {% if day.gaps %}
+  <li>Not seen for {{ day.unseen }} in {{ day.gaps }} gap{{ "" if day.gaps == 1 else "s" }}. The longest began at
+    {{ day.began }} and lasted {{ day.longest }}.</li>
+  {% elif day.pictures > 1 %}
+  <li>No gap of more than 10 seconds.</li>
+  {% endif %}
+  {% if day.at_once %}
+  <li>Pictures came from two sign-ins at once for {{ day.at_once["for"] }}, between {{ day.at_once.begin }} and
+    {{ day.at_once.end }}. A second tab, or a clock that was changed on this computer, can cause that, too.</li>
+  {% endif %}
+  {% if not day.findings %}<li>No findings.</li>{% endif %}
+</ul>
+{% for finding in day.findings %}
+<figure>
+  <img src="{{ source(finding.frame_path) }}" alt="Picture from the camera" loading="lazy" />
+  <figcaption>{{ finding.timestamp[11:] }}: {{ finding.label }}</figcaption>
+</figure>
+{% endfor %}
+{% else %}
+<p>No times and no findings are stored. {{ kept }}</p>
+{% endfor %}
+{% endfor %}
+</body>
+</html>
