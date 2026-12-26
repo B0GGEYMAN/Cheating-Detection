@@ -57,6 +57,8 @@
 
     video {
       width: 100%;
+      max-height: 60vh;
+      background-color: #000;
       box-sizing: border-box;
       border-radius: 8px;
       border: 1px solid #ccc;
@@ -85,6 +87,11 @@
 <div class="container">
   <h1>AI Guardian - Proctoring System</h1>
 
+  <!-- What the camera is doing, above everything else so that it is always on the screen -->
+  <p id="status" role="status"></p>
+  <button type="button" id="restart" hidden>Start the camera again</button>
+  <video id="videoStream" aria-label="Your camera" autoplay muted playsinline hidden></video>
+
   <!-- Student Verification Form -->
   <form id="studentForm">
     <label for="studentId">Student ID</label>
@@ -98,7 +105,8 @@
           a book, another person, a face that is missing, turned away or not yours, and a picture that is too dark.</li>
         <li>It saves the pictures in which it noticed something, the time of every picture and the times you signed
           in. Your ID, name, email and photo were saved when you were registered.</li>
-        <li>Your examiner can see all of this. This page tells you only when your face is not visible, the picture is
+        <li>Your examiner can see all of this. An email with your ID, the time and what was noticed can go to your
+          examiner, too. This page tells you only when your face is not visible, the picture is
           too dark or the camera keeps sending the same picture.</li>
         <li>Pictures and times are kept for {{ keep_days }} days. Your examiner is asked to delete them the next time
           the program starts after that. Your registration stays until your examiner deletes it.</li>
@@ -109,13 +117,9 @@
       <label class="agree"><input type="checkbox" id="agree" required /> I have read this and agree that my camera is
         watched during the exam.</label>
     </div>
-    <button type="submit">Verify and start camera</button>
     <p id="verifyMessage" role="status"></p>
+    <button type="submit">Verify and start camera</button>
   </form>
-
-  <!-- Live Video Stream -->
-  <video id="videoStream" aria-label="Your camera" autoplay muted playsinline hidden></video>
-  <p id="status" role="status"></p>
 </div>
 
 <script>
@@ -128,7 +132,6 @@
   };
   const byId = (id) => document.getElementById(id);
   const video = byId('videoStream');
-  const cameraIsOn = () => video.srcObject?.getVideoTracks()[0].readyState === 'live';
   let verifying = false;
   let signIn = ''; // the number of this page's sign-in
 
@@ -148,11 +151,11 @@
       throw new Error('The server could not be reached.');
     }
     const result = await response.json().catch(() => ({ message: 'The server had a problem. Check its log.' }));
-    if (!response.ok) throw new Error(result.message);
+    if (!response.ok) throw Object.assign(new Error(result.message), { status: response.status });
     return result;
   }
 
-  // Verify student details, then start the camera
+  // Check the ID and the code, then hide the form and start the camera
   byId('studentForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     if (verifying) return; // a second click would start a second camera
@@ -164,33 +167,43 @@
         access_code: byId('accessCode').value,
       }));
       signIn = result.sign_in;
-      show('verifyMessage', result.message, true);
-      if (!cameraIsOn()) await startVideo();
+      byId('studentForm').reset(); // nobody else should read the code here
+      byId('studentForm').hidden = true;
+      show('verifyMessage', '', true);
+      startVideo(`${result.message} `);
     } catch (error) {
       show('verifyMessage', error.message, false);
     }
     verifying = false;
   });
 
-  // Start video stream
-  async function startVideo() {
-    show('status', 'Allow the camera when your browser asks. If nothing happens, reload the page and verify again.', true);
+  byId('restart').addEventListener('click', () => startVideo());
+
+  // Start the camera. It needs no code, because this page is still signed in
+  async function startVideo(greeting = '') {
+    byId('restart').hidden = true;
+    show('status', `${greeting}Allow the camera when your browser asks. If nothing happens, reload the page and sign in again.`, true);
     try {
       video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
       video.hidden = false;
       await video.play();
     } catch (error) {
-      video.srcObject?.getTracks().forEach((track) => track.stop());
-      show('status', 'The camera could not start. Allow access to it, then verify again.', false);
+      stopVideo('The camera could not start. Allow access to it, then start it again.');
       return;
     }
     const track = video.srcObject.getVideoTracks()[0];
-    track.addEventListener('ended', () => {
-      video.hidden = true; // it would keep showing the last picture
-      show('status', 'The camera stopped. Verify again to restart it.', false);
-    });
+    track.addEventListener('ended', () => stopVideo('The camera stopped.'));
     show('status', 'Checking the first picture. This can take a while.', true);
     checkFrames(track);
+  }
+
+  // Offer to start the camera again, or show the form when the sign-in has ended
+  function stopVideo(message, signInEnded = false) {
+    video.srcObject?.getTracks().forEach((track) => track.stop());
+    video.hidden = true; // it would keep showing the last picture
+    byId('restart').hidden = signInEnded;
+    byId('studentForm').hidden = !signInEnded;
+    show('status', message, false);
   }
 
   // Send one picture, wait for the answer, pause, and repeat until this camera stops
@@ -209,7 +222,9 @@
           show('status', advice ?? 'Your pictures are being checked.', !advice);
         }
       } catch (error) {
-        if (track.readyState === 'live') show('status', `The last picture was not checked: ${error.message}`, false);
+        if (track.readyState !== 'live') return; // this camera has stopped, and another one may be running
+        if (error.status === 401) return stopVideo(error.message, true);
+        show('status', `The last picture was not checked: ${error.message}`, false);
       }
       await new Promise((resolve) => setTimeout(resolve, FRAME_INTERVAL));
     }

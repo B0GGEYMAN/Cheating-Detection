@@ -802,7 +802,7 @@ def test_removing_an_unknown_student_is_an_error(web, client, tmp_path, student_
 def test_the_page_says_what_is_recorded_and_for_how_long(tmp_path, detector, monkeypatch):
     monkeypatch.setenv("KEEP_DAYS", "14")
     page = " ".join(guardian.create_app(tmp_path, detector).test_client().get("/").text.split())
-    for part in ("every 2 seconds", "14 days", "examiner", "makes mistakes", "another arrangement"):
+    for part in ("every 2 seconds", "14 days", "examiner", "email with your ID", "makes mistakes", "another arrangement"):
         assert part in page
 
 
