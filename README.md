@@ -49,7 +49,7 @@ flask add-student S1 "Asha Rao" asha@example.com --photo asha.jpg
 python app.py
 ```
 
-`flask add-student` prints an access code, for example `3f9a-1c2e-77b0`. Give it to the student in private: whoever has the ID and the code can sign in as that student. Capitals, spaces and hyphens do not matter when it is typed.
+`flask add-student` prints an access code, for example `3f9a-1c2e-77b0`. Give it to the student in private: whoever has the ID and the code can sign in as that student. Capitals, spaces and hyphens do not matter when it is typed. Capitals do not matter in an ID either, so `s1` and `S1` are the same student.
 
 Open <http://127.0.0.1:5000>, enter the ID and the code and allow the camera. The first start downloads the EfficientDet weights. Without `--photo`, everything works except face matching.
 

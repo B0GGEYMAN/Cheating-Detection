@@ -109,9 +109,18 @@ def timestamp(moment: datetime.datetime | None = None) -> str:
     return (moment or datetime.datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def must_be_registered(student_id: str) -> None:
-    if not query("SELECT 1 FROM students WHERE id = ?", (student_id,)):
+def find_student(student_id: str) -> sqlite3.Row | None:
+    """Capitals do not matter. An older database can hold both S1 and s1; then the exact spelling comes first."""
+    rows = query("SELECT * FROM students WHERE id = ? COLLATE NOCASE ORDER BY id = ? DESC", (student_id, student_id))
+    return rows[0] if rows else None
+
+
+def stored_id(student_id: str) -> str:
+    """The ID as it was registered, for commands. They stop here when nobody has it."""
+    student = find_student(student_id)
+    if not student:
         raise click.ClickException(f"Student {student_id} is not registered.")
+    return student["id"]
 
 
 def setting(name: str, default: float, low: float, high: float) -> float:
@@ -275,10 +284,11 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         data = request.get_json(silent=True)
         data = data if isinstance(data, dict) else {}
         student_id, code = str(data.get("student_id", "")).strip(), digest(str(data.get("access_code", "")))
-        right = "SELECT name FROM students WHERE id = ? AND code = ?"
+        right = "SELECT id, name FROM students WHERE id = ? COLLATE NOCASE AND code = ?"
         known = STUDENT_ID.fullmatch(student_id) and query(right, (student_id, code))
         if not known:  # Tries are not limited: nobody can guess 48 random bits, but a limit could lock the student out.
             return jsonify(message="This ID and access code do not match. Your examiner can give you a new code."), 403
+        student_id, name = known[0]
         # Signing in again in the same browser does not start "in a row" from zero. It is a copy, so that the pictures
         # of an older window that is still open do not mix with the new ones.
         previous = monitors.get(session.get("sign_in")) if session.get("student_id") == student_id else None
@@ -290,7 +300,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         for ended in sign_ins(student_id)[ACTIVE_SIGN_INS:]:
             monitors.pop(ended, None)
         session.update(student_id=student_id, code=code, sign_in=number)
-        return jsonify(message=f"Verified. Good luck, {known[0]['name']}.", sign_in=number)
+        return jsonify(message=f"Verified. Good luck, {name}.", sign_in=number)
 
     @app.post("/analyze_frame")
     def analyze_frame():
@@ -360,10 +370,10 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
                 (detector or Detector()).encode_face(read_image(photo))
             except ValueError as error:
                 raise click.BadParameter(str(error), param_hint="--photo") from error
-        name = name.strip()
-        for known in query("SELECT name FROM students WHERE id = ?", (student_id,)):
-            if known["name"].casefold() != name.casefold():  # old findings would get the new name
-                raise click.ClickException(f"{student_id} already belongs to {known['name']}.")
+        name, known = name.strip(), find_student(student_id)
+        if known and known["name"].casefold() != name.casefold():  # old findings would get the new name
+            raise click.ClickException(f"{known['id']} already belongs to {known['name']}.")
+        student_id = known["id"] if known else student_id
         query("INSERT OR REPLACE INTO students (id, name, email) VALUES (?, ?, ?)", (student_id, name, email.strip()))
         if photo:
             (data_dir / "faces" / student_id).write_bytes(photo)
@@ -375,14 +385,13 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
     @click.argument("student_id")
     def new_code(student_id):
         """Replace a student's access code. Whoever signed in with the old one has to sign in again."""
-        must_be_registered(student_id)
-        give_new_code(student_id)
+        give_new_code(stored_id(student_id))
 
     @app.cli.command("remove-student")
     @click.argument("student_id")
     def remove_student(student_id):
         """Delete a student and everything stored about them, and all reports."""
-        must_be_registered(student_id)
+        student_id = stored_id(student_id)
         (data_dir / "faces" / student_id).unlink(missing_ok=True)
         theirs = "student_id = ?"
         named = "event GLOB 'Student ' || ? || ' *'"  # LIKE would take the _ in S_1 for any letter
@@ -394,7 +403,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
     def report(student_id):
         """Write a page about all students for the examiner, or a copy about one that holds its own pictures."""
         if student_id is not None:
-            must_be_registered(student_id)
+            student_id = stored_id(student_id)
 
         def source(frame: str) -> str:
             file = data_dir / "frames" / frame

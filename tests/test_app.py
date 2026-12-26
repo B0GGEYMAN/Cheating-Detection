@@ -787,6 +787,37 @@ def test_an_id_cannot_be_given_to_somebody_else(web, code):
     assert try_code(web.test_client(), code).status_code == 403
 
 
+def test_capitals_in_an_id_do_not_matter(web, code, detector, tmp_path):
+    detector.findings = [Finding("Book", 0.9)]
+    page = sign_in(web, code, "s1")
+    send(page), send(page)
+    assert labels(web, "S1") == ["Book"] and [name[:3] for name in os.listdir(tmp_path / "frames")] == ["S1-"]
+    assert {who for (who,) in rows(web, "SELECT student_id FROM pictures")} == {"S1"}
+    command = web.test_cli_runner().invoke
+    assert command(args=["report", "s1"]).exit_code == 0 and "Book" in (tmp_path / "report-S1.html").read_text()
+    new = re.search(r"\w{4}-\w{4}-\w{4}", command(args=["new-code", "s1"]).output)[0]
+    assert send(page).status_code == 401 and send(sign_in(web, new, "S1")).status_code == 200
+    assert command(args=["remove-student", "s1"]).exit_code == 0
+    assert rows(web, "SELECT * FROM students") == rows(web, "SELECT * FROM logs") == []
+
+
+def test_an_id_that_differs_only_in_capitals_is_the_same_student(web, code, tmp_path):
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(JPEG)
+    assert web.test_cli_runner().invoke(args=["add-student", "s1", "Ben", "ben@example.com"]).exit_code != 0
+    new = add(web, "s1", "Asha Rao", "--photo", str(photo))
+    assert rows(web, "SELECT id FROM students") == [("S1",)] and os.listdir(tmp_path / "faces") == ["S1"]
+    assert try_code(web.test_client(), new).status_code == 200
+
+
+def test_ids_that_differ_only_in_capitals_in_an_older_database_stay_apart(web, code):
+    with web.app_context():
+        guardian.query("INSERT INTO students (id, name, email) VALUES ('s1', 'Ben', 'ben@example.com')")
+    new = re.search(r"\w{4}-\w{4}-\w{4}", web.test_cli_runner().invoke(args=["new-code", "s1"]).output)[0]
+    assert "Asha" in try_code(web.test_client(), code).json["message"]
+    assert "Ben" in try_code(web.test_client(), new).json["message"]
+
+
 def test_mail_password_is_sent_only_to_a_checked_server(monkeypatch):
     calls = []
 
