@@ -63,8 +63,9 @@ GROUP BY day
 
 
 def streak_name(finding) -> str:
-    """Both of these labels mean that no face was found, so dim light may switch between them freely."""
-    return "No face visible" if finding.label == "Picture too dark" else finding.label
+    """Labels that can take turns while a student does one thing count as one: dim light, or looking left and right."""
+    together = {"Picture too dark": "No face visible", "Looking Right": "Looking Left"}
+    return together.get(finding.label, finding.label)
 
 
 class Monitor:

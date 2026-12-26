@@ -292,6 +292,30 @@ def test_a_second_window_cannot_block_the_real_camera(web, code, detector):
     assert first() == answer() == 200
 
 
+def test_a_new_window_does_not_wait_for_the_picture_of_an_older_one(web, client, code, detector):
+    started, release = detector.hold()
+    first = in_background(send, client)
+    assert started.wait(5)
+    second = web.test_client()
+    second._cookies = client._cookies  # another window of the same browser
+    second.environ_base["HTTP_X_SIGN_IN"] = str(try_code(second, code).json["sign_in"])
+    answer = in_background(send, second)
+    time.sleep(0.2)
+    release.set()
+    assert first() == answer() == 200
+
+
+def test_the_next_student_at_the_same_computer_starts_from_zero(web, client, detector):
+    ben = add(web, "S2", "Ben")
+    detector.findings = [Finding("Cell phone", 0.9)]
+    send(client)
+    client.environ_base["HTTP_X_SIGN_IN"] = str(try_code(client, ben, "S2").json["sign_in"])
+    send(client)
+    assert labels(web, "S2") == []  # Asha's picture is not the first of two in a row for Ben
+    send(client)
+    assert labels(web, "S2") == ["Cell phone"]
+
+
 def test_a_student_can_always_sign_in_again_and_the_oldest_sign_in_ends(web, code, other):
     pages = [sign_in(web, code) for _ in range(guardian.ACTIVE_SIGN_INS + 1)]
     assert [send(page).status_code for page in pages] == [401] + [200] * guardian.ACTIVE_SIGN_INS
@@ -936,3 +960,10 @@ def test_a_phone_is_logged_when_pictures_are_checked_slowly():
     events, phone = guardian.Monitor(), [Finding("Cell phone", 0.9)]
     assert events.update(phone, 0) == []
     assert events.update(phone, 31) == phone
+
+
+def test_looking_left_and_right_in_turns_is_looking_away():
+    events = guardian.Monitor()
+    logged = [events.update([Finding(("Looking Left", "Looking Right")[i % 2], 1.0)], 2 * i) for i in range(300)]
+    assert sum(map(len, logged)) == 20  # ten minutes, once every 30 seconds
+    assert logged[1] == [Finding("Looking Right", 1.0)]  # it says what this picture shows
