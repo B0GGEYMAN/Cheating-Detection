@@ -77,7 +77,7 @@ Set these as environment variables.
 | Variable | Meaning |
 |---|---|
 | `THRESHOLD` | from 0 to 1, the default is 0.7. A lower value finds more and is wrong more often. It works for a phone, a book and a second person found by EfficientDet, where it is how sure the model is, and for looking left or right, where it is how far the head is turned. The other findings are yes or no, so it does not change them |
-| `KEEP_DAYS` | days after which findings, saved pictures and times are deleted; the default is 30 |
+| `KEEP_DAYS` | days after which findings, saved pictures and times are deleted; the default is 30. The report names this number, so set it for `flask report`, too |
 | `SECRET_KEY` | signs the cookies of students who are signed in. Without it, a random key is made once and kept in `dataset/secret_key` |
 | `EMAIL_HOST`, `ADMIN_EMAIL` | turn on email alerts and say who gets them: at most one about each student in 10 minutes |
 | `EMAIL_PORT`, `EMAIL_USER`, `EMAIL_PASSWORD` | mail server login; the port defaults to 587 |

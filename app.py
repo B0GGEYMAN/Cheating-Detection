@@ -153,13 +153,13 @@ def delete_old_data(app: Flask) -> None:
     old = {name: "timestamp < ?" for name in ("detections", "logs")}
     old["pictures"] = "datetime(time, 'unixepoch', 'localtime') < ?"
     with app.app_context():
-        counts = [query(f"SELECT count(*) FROM {name} WHERE {which}", (oldest,))[0][0] for name, which in old.items()]
+        counts = [query(f"SELECT count(*) FROM {name} WHERE {rule}", (oldest,))[0][0] for name, rule in old.items()]
     if not any(counts):
         return
     try:
         agreed = click.confirm(
             f"{counts[0]} findings with their pictures, and {sum(counts[1:])} times of sign-ins and pictures, are older"
-            f" than {days:g} days. They will be deleted for good. To keep them, answer no and set KEEP_DAYS to more days."
+            f" than {days:g} days. They will be deleted for good. To keep them, answer no and set KEEP_DAYS to more."
             " Delete them now?"
         )
     except click.Abort:  # Ctrl+C, or nobody is there to answer
@@ -405,14 +405,13 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         students = []
         for student in query("SELECT * FROM students WHERE id = ? OR ? IS NULL ORDER BY id", (student_id, student_id)):
             who = (student["id"],)
-            signed_in = query("SELECT timestamp FROM logs WHERE event = 'Student ' || ? || ' verified' ORDER BY id", who)
+            logs = query("SELECT timestamp FROM logs WHERE event = 'Student ' || ? || ' verified' ORDER BY id", who)
             pictures = query("SELECT time, sign_in FROM pictures WHERE student_id = ? ORDER BY time", who)
             findings = query("SELECT * FROM detections WHERE student_id = ? ORDER BY id", who)
-            students.append((student, sort_into_days([moment for (moment,) in signed_in], pictures, findings)))
+            students.append((student, sort_into_days([moment for (moment,) in logs], pictures, findings)))
         page = data_dir / (f"report-{student_id}.html" if student_id else "report.html")
-        about = {"students": students, "made": timestamp(), "keep_days": f"{keep_days:g}"}
-        text = render_template("report.html", source=source, **about)
-        page.write_text(text, encoding="utf-8")
+        about = {"students": students, "source": source, "made": timestamp(), "keep_days": f"{keep_days:g}"}
+        page.write_text(render_template("report.html", **about), encoding="utf-8")
         click.echo(f"Open {page.resolve()} in a browser.")
 
     return app
