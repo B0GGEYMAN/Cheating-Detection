@@ -149,9 +149,25 @@ def delete_data(data_dir: Path, value: str, detections: str, **others: str) -> N
 
 def delete_old_data(app: Flask) -> None:
     """Called when the server starts, and not by the commands: they may run in a terminal without its KEEP_DAYS."""
-    oldest = timestamp(datetime.datetime.now() - datetime.timedelta(days=app.config["KEEP_DAYS"]))
-    seen = "datetime(time, 'unixepoch', 'localtime') < ?"
-    delete_data(app.config["DATA_DIR"], oldest, detections="timestamp < ?", logs="timestamp < ?", pictures=seen)
+    days = app.config["KEEP_DAYS"]
+    oldest = timestamp(datetime.datetime.now() - datetime.timedelta(days=days))
+    old = {name: "timestamp < ?" for name in ("detections", "logs")}
+    old["pictures"] = "datetime(time, 'unixepoch', 'localtime') < ?"
+    with app.app_context():
+        counts = [query(f"SELECT count(*) FROM {name} WHERE {which}", (oldest,))[0][0] for name, which in old.items()]
+    if not any(counts):
+        return
+    try:
+        agreed = click.confirm(
+            f"{counts[0]} findings with their pictures, and {sum(counts[1:])} times of sign-ins and pictures, are older"
+            f" than {days:g} days. They will be deleted for good. To keep them, answer no and set KEEP_DAYS to more days."
+            " Delete them now?"
+        )
+    except click.Abort:  # Ctrl+C, or nobody is there to answer
+        agreed = False
+    if not agreed:
+        raise SystemExit("Nothing was deleted. The server did not start.")
+    delete_data(app.config["DATA_DIR"], oldest, **old)
 
 
 def sign_ins(student_id: str, limit: int = -1) -> list[int]:

@@ -5,6 +5,7 @@ import gc
 import io
 import os
 import re
+import runpy
 import sqlite3
 import ssl
 import subprocess
@@ -571,7 +572,75 @@ def everything_in(folder):
     return b"\n".join(str(file).encode() + file.read_bytes() for file in folder.rglob("*") if file.is_file())
 
 
-def test_old_data_is_deleted_when_the_server_starts(tmp_path, detector, clock, monkeypatch):
+@pytest.fixture
+def questions(monkeypatch):
+    """What the server asked before it deleted something. Everything is answered with ``questions.answer``."""
+
+    class Questions(list):
+        answer = True
+
+        def confirm(self, text, **options):
+            self.append(text)
+            return self.answer
+
+    questions = Questions()
+    monkeypatch.setattr(guardian.click, "confirm", questions.confirm)
+    return questions
+
+
+def start_server(folder, monkeypatch):
+    """Run ``python app.py`` in a folder, up to the moment when it would wait for students."""
+    started = []
+    monkeypatch.chdir(folder)
+    monkeypatch.setattr("detector.Detector", FakeDetector)
+    monkeypatch.setattr(guardian.Flask, "run", lambda app, **options: started.append(options["host"]))
+    runpy.run_path(guardian.__file__, run_name="__main__")
+    return started
+
+
+def test_the_server_asks_before_it_deletes_old_findings(tmp_path, detector, clock, questions, monkeypatch):
+    web = guardian.create_app(tmp_path / "dataset", detector)
+    detector.findings = [Finding("Book", 0.9), Finding("Cell phone", 0.9)]
+    page = sign_in(web, add(web))
+    send(page), send(page)
+    report(web, tmp_path / "dataset")
+    clock.wait(29 * 86400)
+    assert start_server(tmp_path, monkeypatch) == ["127.0.0.1"] and questions == []  # nothing is old
+
+    clock.wait(2 * 86400)
+    before, questions.answer = everything_in(tmp_path), False
+    with pytest.raises(SystemExit, match="Nothing was deleted"):
+        start_server(tmp_path, monkeypatch)
+    assert everything_in(tmp_path) == before
+    for part in ("2 findings", "30 days", "for good", "KEEP_DAYS"):
+        assert part in questions[0]
+
+    questions.answer = True
+    assert start_server(tmp_path, monkeypatch) == ["127.0.0.1"]
+    assert labels(web) == [] and not list((tmp_path / "dataset" / "frames").iterdir())
+    assert start_server(tmp_path, monkeypatch) == ["127.0.0.1"] and len(questions) == 2  # it asks once
+
+
+def test_old_times_without_findings_are_not_deleted_silently_either(web, client, clock, questions):
+    send(client)
+    clock.wait(31 * 86400)
+    questions.answer = False
+    with pytest.raises(SystemExit):
+        guardian.delete_old_data(web)
+    assert "0 findings" in questions[0] and len(rows(web, "SELECT * FROM pictures")) == 1
+
+
+def test_a_server_that_nobody_can_answer_deletes_nothing(web, client, detector, clock, monkeypatch):
+    detector.findings = [Finding("Book", 0.9)]
+    send(client), send(client)
+    clock.wait(31 * 86400)
+    monkeypatch.setattr(sys, "stdin", io.StringIO())  # as when a service starts it
+    with pytest.raises(SystemExit, match="Nothing was deleted"):
+        guardian.delete_old_data(web)
+    assert labels(web) == ["Book"]
+
+
+def test_old_data_is_deleted_when_the_server_starts(tmp_path, detector, clock, questions, monkeypatch):
     web = guardian.create_app(tmp_path, detector)
     code = add(web)
     detector.findings = [Finding("Book", 0.9)]

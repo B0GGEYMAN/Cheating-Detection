@@ -63,7 +63,10 @@ Open <http://127.0.0.1:5000>, enter the ID and the code and allow the camera. Th
 | `flask report ID` | writes `dataset/report-ID.html` about one student. The pictures are inside the file, so it can be given to the student |
 | `flask remove-student ID` | deletes the student, their photo, findings, pictures and times, and all reports, because those may show them. Close the student's page first |
 
-Students from a version without access codes stay registered, but each needs `flask new-code ID` once.
+### Updating from an older version
+
+- **Older versions kept everything. This one deletes findings, their pictures and all times that are older than 30 days when the server starts.** It says how many there are and asks first. Answer no to keep them: nothing is deleted and the server stops. Then set `KEEP_DAYS` to more days and start it again.
+- Students stay registered, but each needs an access code: run `flask new-code ID` once for each.
 
 ### Optional settings
 
@@ -83,7 +86,7 @@ Set these as environment variables.
 
 - Before the camera starts, the page says what is recorded, who sees it, for how long, that the software makes mistakes and whom to ask for another arrangement. The student has to tick a box to go on.
 - A registered photo is saved as a new file, so the place and other details that a phone writes into a photo are not kept. A photo from an older version still has them until you add it again with `flask add-student`, which also makes a new code.
-- Data older than `KEEP_DAYS` is deleted each time you start the server with `python app.py`, together with the reports that may show it. The `flask` commands never do this. **To keep data longer than 30 days, set `KEEP_DAYS` before every start.** Registrations and photos stay until `flask remove-student`.
+- Data older than `KEEP_DAYS` is deleted when you start the server with `python app.py`, together with the reports that may show it. The server asks first, and stops if you answer no or if nobody can answer. The `flask` commands never do this. To keep data longer than 30 days, set `KEEP_DAYS` before every start. Registrations and photos stay until `flask remove-student`.
 - Copies of a report that you moved out of `dataset/` or gave away are yours to delete.
 - On Linux and macOS only your own account can open `dataset/`. On Windows the program cannot set this, so keep the folder in your user folder, which other accounts normally cannot open.
 
