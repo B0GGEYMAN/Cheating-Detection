@@ -3,6 +3,7 @@
 import datetime
 import gc
 import io
+import itertools
 import os
 import re
 import runpy
@@ -21,13 +22,16 @@ import pytest
 import app as guardian
 from detector import Detector, Finding, head_direction, letterbox
 
+numbers = itertools.count()
 
 
-def picture(brightness):
-    return cv2.imencode(".jpg", np.full((48, 64, 3), brightness, np.uint8))[1].tobytes()
+def picture(brightness=128):
+    """A JPEG that is never the same twice, as from a real camera: a number follows the end of the image."""
+    image = cv2.imencode(".jpg", np.full((48, 64, 3), brightness, np.uint8))[1].tobytes()
+    return image + str(next(numbers)).encode()
 
 
-JPEG = picture(128)
+JPEG = picture()
 
 
 def add(web, student_id="S1", name="Asha Rao", *options) -> str:
@@ -140,8 +144,8 @@ def report(web, tmp_path, *student_id):
     return " ".join(page.read_text(encoding="utf-8").split())
 
 
-def send(client, data=JPEG):
-    return client.post("/analyze_frame", data=data, content_type="image/jpeg")
+def send(client, data=None):
+    return client.post("/analyze_frame", data=picture() if data is None else data, content_type="image/jpeg")
 
 
 def rows(web, sql):
@@ -388,18 +392,36 @@ def test_a_frozen_camera_is_time_not_seen(web, client, tmp_path, clock):
     for number in range(10):
         send(client, picture(number))
         clock.wait(2)
-    for _ in range(300):
-        send(client, picture(9))
+    frozen = picture()
+    for _ in range(301):
+        send(client, frozen)
         clock.wait(2)
-    send(client, picture(10))
+    send(client)
     page = report(web, tmp_path)
     assert "Not seen for 602 s in 1 gap" in page and "No findings" in page
+
+
+def test_a_frozen_picture_is_checked_once_and_the_student_is_told(web, client, detector):
+    detector.findings = [Finding("Looking Left", 0.9)]
+    assert send(client, JPEG).json == {"problem": None}
+    for _ in range(20):
+        assert send(client, JPEG).json == {"problem": "Picture does not change"}
+    assert len(detector.references) == 1 and labels(web) == []
+    send(client)  # the camera works again, and the student still looks away
+    assert labels(web) == ["Looking Left"]
+
+
+def test_a_picture_that_could_not_be_checked_may_be_sent_again(client, detector):
+    analyse, detector.analyse = detector.analyse, lambda image, reference=None: 1 / 0
+    assert send(client, JPEG).status_code == 500
+    detector.analyse = analyse
+    assert send(client, JPEG).json == {"problem": None}
 
 
 def test_signing_in_again_does_not_make_a_frozen_picture_new(web, client, code, tmp_path, clock):
     for _ in range(10):
         client.environ_base["HTTP_X_SIGN_IN"] = str(try_code(client, code).json["sign_in"])
-        send(client)
+        send(client, JPEG)
         clock.wait(8)
     assert len(rows(web, "SELECT * FROM pictures")) == 1
 

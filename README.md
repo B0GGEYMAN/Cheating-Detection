@@ -22,7 +22,7 @@ Traditional proctoring methods, such as physical invigilation and online human m
 | Face does not match | the face differs from the student's registered photo |
 | Looking Left, Looking Right | position of the nose between the eyes |
 
-The page sends one picture every 2 seconds. A finding is logged when its confidence reaches the threshold in two pictures in a row, and at most once every 30 seconds. The picture is saved with it. The page tells the student only what they can correct: that their face is not visible or that the picture is too dark. Everything else is only for the examiner.
+The page sends one picture every 2 seconds. A finding is logged when its confidence reaches the threshold in two pictures in a row, and at most once every 30 seconds. The picture is saved with it. A picture that is exactly the same as the last one comes from a frozen camera and is not checked again. The page tells the student only what they can correct: that their face is not visible, that the picture is too dark or that the camera keeps sending the same picture. Everything else is only for the examiner.
 
 "In a row" is counted for each sign-in, so clean pictures from a second window cannot interrupt the count of the first. A student can always sign in again. The newest three sign-ins stay active and a fourth ends the oldest, so one student has at most three pictures waiting to be checked.
 

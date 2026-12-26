@@ -317,6 +317,9 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         if not monitor.checking.acquire(blocking=False):
             return jsonify(message="Your last picture is still being checked."), 429
         try:
+            shown = hashlib.sha256(data).digest()
+            if shown == monitor.last_picture:  # a frozen camera; it shows nothing new, so it is not seeing the student
+                return jsonify(problem="Picture does not change")
             with lock:
                 if not active_sign_in():  # newer ones came while this picture waited
                     return jsonify(message="This sign-in has ended. Sign in again."), 401
@@ -331,9 +334,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
                 alert = events and now - mailed.get(student_id, -math.inf) >= MAIL_EVERY
                 if alert:
                     mailed[student_id] = now
-            shown = hashlib.sha256(data).digest()
-            if shown != monitor.last_picture:  # a frozen camera sends the same picture for ever, and that is not seeing
-                query("INSERT INTO pictures VALUES (?, ?, ?)", (student_id, sign_in, taken.timestamp()))
+            query("INSERT INTO pictures VALUES (?, ?, ?)", (student_id, sign_in, taken.timestamp()))
             monitor.last_picture = shown
         finally:
             monitor.checking.release()

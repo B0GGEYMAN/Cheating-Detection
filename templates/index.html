@@ -98,8 +98,8 @@
           a book, another person, a face that is missing, turned away or not yours, and a picture that is too dark.</li>
         <li>It saves the pictures in which it noticed something, the time of every picture and the times you signed
           in. Your ID, name, email and photo were saved when you were registered.</li>
-        <li>Your examiner can see all of this. This page tells you only when your face is not visible or the picture
-          is too dark.</li>
+        <li>Your examiner can see all of this. This page tells you only when your face is not visible, the picture is
+          too dark or the camera keeps sending the same picture.</li>
         <li>Pictures and times are kept for {{ keep_days }} days. Your examiner is asked to delete them the next time
           the program starts after that. Your registration stays until your examiner deletes it.</li>
         <li>The program makes mistakes. Thinking, reading or poor light can look like cheating to it. What it notices
@@ -124,6 +124,7 @@
   const ADVICE = {
     'No face visible': 'Your face is not visible. Sit in front of the camera.',
     'Picture too dark': 'The picture is too dark. Turn on a light or uncover the camera.',
+    'Picture does not change': 'Your camera keeps sending the same picture. Close other programs that use it.',
   };
   const byId = (id) => document.getElementById(id);
   const video = byId('videoStream');

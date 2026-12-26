@@ -219,8 +219,8 @@ def test_two_tabs_of_one_browser_do_not_block_each_other(page, detector):
     assert problems == []
 
 
-def test_a_frozen_camera_sends_the_same_bytes(page, detector, tmp_path):
-    """The report counts a frozen camera as time not seen because its pictures do not differ at all."""
+def test_a_frozen_camera_is_noticed_and_the_student_is_told(page, detector, tmp_path):
+    """This works only because a browser sends exactly the same bytes for a picture that did not change."""
     page.evaluate("""
         const canvas = document.createElement('canvas'), pen = canvas.getContext('2d');
         [canvas.width, canvas.height] = [640, 480];
@@ -229,10 +229,12 @@ def test_a_frozen_camera_sends_the_same_bytes(page, detector, tmp_path):
         const stream = canvas.captureStream();
         navigator.mediaDevices.getUserMedia = async () => { setTimeout(() => pen.fillRect(0, 0, 9, 9), 500); return stream; };
     """)
+    sent = []
+    page.on("request", lambda request: request.url.endswith("/analyze_frame") and sent.append(1))
     verify(page)
-    status(page, "Your pictures are being checked")
-    page.wait_for_timeout(500)
-    assert pictures_sent_in_two_seconds(page, detector) >= 3
+    status(page, "Your camera keeps sending the same picture")
+    page.wait_for_timeout(2000)
+    assert len(sent) >= 5 and len(detector.references) <= 2  # before and after the small change
     with sqlite3.connect(tmp_path / "proctoring.db") as db:
-        assert db.execute("SELECT count(*) FROM pictures").fetchone()[0] <= 2  # before and after the small change
+        assert db.execute("SELECT count(*) FROM pictures").fetchone()[0] <= 2
     db.close()
