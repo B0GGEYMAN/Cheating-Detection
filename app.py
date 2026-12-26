@@ -91,10 +91,16 @@ class Monitor:
         return events
 
 
+def open_database(data_dir: Path) -> sqlite3.Connection:
+    db = sqlite3.connect(data_dir / "proctoring.db")
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA secure_delete = ON")  # or deleted and replaced text could still be found in the file
+    return db
+
+
 def query(sql: str, args: tuple = ()) -> list[sqlite3.Row]:
     """Run one statement and commit it."""
-    with closing(sqlite3.connect(current_app.config["DATA_DIR"] / "proctoring.db")) as db, db:
-        db.row_factory = sqlite3.Row
+    with closing(open_database(current_app.config["DATA_DIR"])) as db, db:
         return db.execute(sql, args).fetchall()
 
 
@@ -130,8 +136,7 @@ def give_new_code(student_id: str) -> None:
 
 def delete_data(data_dir: Path, value: str, detections: str, **others: str) -> None:
     """Delete the rows that match a condition, the pictures they name, and the reports, which may show both."""
-    with closing(sqlite3.connect(data_dir / "proctoring.db")) as db, db:
-        db.execute("PRAGMA secure_delete = ON")  # or deleted text could still be found in the file
+    with closing(open_database(data_dir)) as db, db:
         named = db.execute(f"DELETE FROM detections WHERE {detections} RETURNING frame_path", (value,)).fetchall()
         for (frame,) in named:
             (data_dir / "frames" / frame).unlink(missing_ok=True)
@@ -206,7 +211,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         SESSION_COOKIE_SAMESITE="Lax",
         MAX_CONTENT_LENGTH=2 * 1024 * 1024,
     )
-    with closing(sqlite3.connect(data_dir / "proctoring.db")) as db, db:
+    with closing(open_database(data_dir)) as db, db:
         db.executescript(SCHEMA)
         if "code" not in [column[1] for column in db.execute("PRAGMA table_info(students)")]:
             db.execute("ALTER TABLE students ADD COLUMN code TEXT NOT NULL DEFAULT ''")  # matches no code

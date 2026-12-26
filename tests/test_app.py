@@ -629,6 +629,15 @@ def test_removing_a_student_leaves_nothing_about_them(web, detector, tmp_path):
     assert send(pages["S_1"]).status_code == 401  # the server is still running
 
 
+def test_removing_a_student_also_removes_details_that_were_replaced(web, tmp_path):
+    command = web.test_cli_runner().invoke
+    for email in ("a.long.first.address@example.com", "x@y.z"):  # the shorter row leaves a rest of the longer one
+        assert command(args=["add-student", "S1", "Asha Rao", email]).exit_code == 0
+    assert command(args=["remove-student", "S1"]).exit_code == 0
+    left = everything_in(tmp_path)
+    assert b"Asha" not in left and b"address" not in left
+
+
 @pytest.mark.parametrize("student_id", ["S9", "../secret_key", "", "%"])
 def test_removing_an_unknown_student_is_an_error(web, client, tmp_path, student_id):
     before = everything_in(tmp_path)
