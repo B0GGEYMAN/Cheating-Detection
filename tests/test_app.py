@@ -379,16 +379,17 @@ def test_event_time_is_when_the_picture_arrived(web, client, detector, tmp_path,
     assert [frame.name for frame in (tmp_path / "frames").iterdir()] == ["S1-20260102-100005-000000.jpg"]
 
 
-def test_twenty_short_pauses_add_up_in_the_report(web, client, tmp_path, clock):
+def test_twenty_short_pauses_add_up_in_the_report(clock, web, client, tmp_path):
     for number in range(21):
         send(client, picture(number))
         clock.wait(29)
     page = report(web, tmp_path)
-    assert "pictures from 10:00:00 to 10:09:40" in page
-    assert "Not seen for 580 s in 20 gaps" in page and "the longest was 29 s" in page
+    assert "Signed in at 10:00:00." in page
+    assert "21 pictures, the first at 10:00:00 and the last at 10:09:40." in page
+    assert "Not seen for 9 min 40 s in 20 gaps. The longest began at 10:00:00 and lasted 29 s." in page
 
 
-def test_a_frozen_camera_is_time_not_seen(web, client, tmp_path, clock):
+def test_a_frozen_camera_is_time_not_seen(clock, web, client, tmp_path):
     for number in range(10):
         send(client, picture(number))
         clock.wait(2)
@@ -398,7 +399,7 @@ def test_a_frozen_camera_is_time_not_seen(web, client, tmp_path, clock):
         clock.wait(2)
     send(client)
     page = report(web, tmp_path)
-    assert "Not seen for 602 s in 1 gap" in page and "No findings" in page
+    assert "Not seen for 10 min 2 s in 1 gap. The longest began at 10:00:20" in page and "No findings" in page
 
 
 def test_a_frozen_picture_is_checked_once_and_the_student_is_told(web, client, detector):
@@ -426,39 +427,77 @@ def test_signing_in_again_does_not_make_a_frozen_picture_new(web, client, code, 
     assert len(rows(web, "SELECT * FROM pictures")) == 1
 
 
-def test_an_honest_student_with_a_slow_connection_has_no_gaps(web, client, tmp_path, clock):
+def test_an_honest_student_with_a_slow_connection_has_no_gaps(clock, web, client, tmp_path):
     for number in range(50):
         send(client, picture(number))
         clock.wait(9)
     page = report(web, tmp_path)
-    assert "No gap of more than 10 s" in page and "Not seen for" not in page and "same time" not in page
+    assert "No gap of more than 10 seconds." in page and "Not seen for" not in page and "at once" not in page
 
 
-def test_exams_on_two_days_are_reported_apart(web, client, tmp_path, clock):
+def test_waiting_for_the_camera_is_time_not_seen(clock, web, client, tmp_path):
+    clock.wait(40 * 60)
+    send(client)
+    clock.wait(2)
+    send(client)
+    page = report(web, tmp_path)
+    assert "Signed in at 10:00:00." in page and "the first at 10:40:00" in page
+    assert "Not seen for 40 min 0 s in 1 gap. The longest began at 10:00:00 and lasted 40 min 0 s." in page
+
+
+def test_one_picture_and_then_nothing_is_visible(clock, web, client, code, tmp_path):
+    clock.wait(5)
+    send(client)
+    clock.wait(3600)
+    try_code(client, code)
+    page = report(web, tmp_path)
+    assert "Signed in at 10:00:00, 11:00:05." in page and "1 picture, at 10:00:05, and none after it." in page
+    assert "No gap" not in page
+
+
+def test_exams_on_two_days_are_reported_apart(clock, web, client, tmp_path):
     for number in range(4):
-        send(client, picture(number))
+        send(client)
         clock.wait(5 if number % 2 == 0 else 86400)
     page = report(web, tmp_path)
-    assert "2026-01-02: pictures from 10:00:00 to 10:00:05" in page
-    assert "2026-01-03: pictures from 10:00:05 to 10:00:10" in page and "Not seen for" not in page
+    first, second = page.split("<h3>")[1:]
+    assert first.startswith("2026-01-02") and "the first at 10:00:00 and the last at 10:00:05" in first
+    assert second.startswith("2026-01-03") and "the first at 10:00:05 and the last at 10:00:10" in second
+    assert "Not seen for" not in page and "No sign-in is stored for this day." in second
 
 
 def test_two_windows_at_once_are_in_the_report(web, code, tmp_path, clock):
     first, second = sign_in(web, code), sign_in(web, code)
-    for number, page in enumerate((first, second, first, second)):
-        send(page, picture(number))
+    for page in (first, second) * 30:
+        send(page)
         clock.wait(2)
     page = report(web, tmp_path)
-    assert "Signed in 2 times" in page and "more than one window or device at the same time" in page
+    assert "from two sign-ins at once for 1 min 54 s, between 10:00:02 and 10:01:56" in page
+    assert "second tab" in page and "clock" in page  # it does not have to be a second person
 
 
 def test_moving_to_another_computer_is_not_two_at_once(web, code, tmp_path, clock):
     first, second = sign_in(web, code), sign_in(web, code)
-    for number, page in enumerate((first, first, second, second)):
-        send(page, picture(number))
+    for page in (first, first, second, second):
+        send(page)
         clock.wait(2)
     page = report(web, tmp_path)
-    assert "Signed in 2 times" in page and "same time" not in page
+    assert "Signed in at 10:00:00, 10:00:00." in page and "at once" not in page
+
+
+def test_findings_from_an_older_version_are_not_called_an_absence(web, code, tmp_path):
+    with web.app_context():  # older versions stored no times of pictures, and sign-ins may be deleted
+        guardian.query("INSERT INTO detections VALUES (NULL, '2026-01-02 10:00:00', 'S1', 'x.jpg', 'Book', 0.9)")
+    page = report(web, tmp_path)
+    assert "2026-01-02" in page and "Book" in page
+    assert "No times of pictures are stored for this day. Data is kept for 30 days." in page
+    assert "Never" not in page and "No picture came" not in page
+
+
+def test_nothing_stored_is_not_called_never_signed_in(web, code, tmp_path, monkeypatch):
+    monkeypatch.setenv("KEEP_DAYS", "14")
+    page = report(guardian.create_app(tmp_path), tmp_path)
+    assert "No times and no findings are stored. Data is kept for 14 days." in page and "Never" not in page
 
 
 def test_the_report_lists_every_student_and_shows_the_pictures(web, client, detector, tmp_path):
@@ -467,8 +506,8 @@ def test_the_report_lists_every_student_and_shows_the_pictures(web, client, dete
     send(client), send(client)
     page = report(web, tmp_path)
     frame = next((tmp_path / "frames").iterdir()).name
-    assert f'src="frames/{frame}"' in page and "Cell phone, confidence 0.9" in page
-    assert page.index("not proof") < page.index("Asha Rao") < page.index("&lt;script&gt;") < page.index("Never signed in")
+    assert f'src="frames/{frame}"' in page and "Cell phone" in page and "confidence" not in page
+    assert page.index("not proof") < page.index("Asha Rao") < page.index("&lt;script&gt;") < page.index("No times")
     assert "<script>" not in page
 
 
@@ -740,7 +779,7 @@ def test_removing_a_student_leaves_nothing_about_them(web, detector, tmp_path):
     for who in ("SA1", "S_1-2"):
         assert labels(web, who) == ["Book"] and (tmp_path / "faces" / who).exists()
         assert send(pages[who]).status_code == 200
-        assert "Signed in 1 time." in report(web, tmp_path, who)
+        assert "Signed in at" in report(web, tmp_path, who)
     assert send(pages["S_1"]).status_code == 401  # the server is still running
 
 
@@ -803,7 +842,8 @@ def test_pages_cannot_be_framed_or_stored(client):
 
 def test_one_email_for_each_student_in_ten_minutes(web, code, other, detector, monkeypatch):
     mails, now = [], [0.0]
-    monkeypatch.setattr(guardian, "send_email_alert", lambda subject, message: mails.append(subject[-2:]))
+    texts = []
+    monkeypatch.setattr(guardian, "send_email_alert", lambda who, text: mails.append(who[-2:]) or texts.append(text))
     monkeypatch.setattr(guardian.time, "monotonic", lambda: now[0])
     detector.findings = [Finding("Cell phone", 0.9)]
     first, second = sign_in(web, code), sign_in(web, code)
@@ -819,6 +859,7 @@ def test_one_email_for_each_student_in_ten_minutes(web, code, other, detector, m
     send(other), send(other)
     ten_minutes()
     assert mails == ["S1", "S2", "S1"]
+    assert "Cell phone" in texts[0] and "not proof" in texts[0] and "0.9" not in texts[0]
 
 
 def test_bad_ids_are_refused(web):

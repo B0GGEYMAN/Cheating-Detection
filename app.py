@@ -27,6 +27,7 @@ import numpy as np
 from flask import Flask, current_app, jsonify, render_template, request, session
 
 from detector import Detector
+from report import sort_into_days
 
 DEFAULT_THRESHOLD = 0.7
 MAX_FRAME_PIXELS = 1920 * 1080  # the page sends about 640 x 480; bigger ones hold up the models
@@ -47,18 +48,6 @@ CREATE TABLE IF NOT EXISTS detections (
 );
 CREATE TABLE IF NOT EXISTS pictures (student_id TEXT NOT NULL, sign_in INTEGER NOT NULL, time REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS pictures_student ON pictures (student_id);
-"""
-
-# When a student was seen on each day. ``gap`` is the time since the picture before. A picture from an older sign-in
-# after one from a newer sign-in means that both are in use.
-DAYS_SEEN = """
-SELECT day, time(min(time), 'unixepoch', 'localtime') AS first, time(max(time), 'unixepoch', 'localtime') AS last,
-    total(gap) FILTER (WHERE gap > 10) AS unseen, count(*) FILTER (WHERE gap > 10) AS gaps, max(gap) AS longest,
-    max(sign_in < sign_in_before) AS several
-FROM (SELECT *, time - lag(time) OVER same_day AS gap, lag(sign_in) OVER same_day AS sign_in_before
-      FROM (SELECT *, date(time, 'unixepoch', 'localtime') AS day FROM pictures WHERE student_id = ?)
-      WINDOW same_day AS (PARTITION BY day ORDER BY time))
-GROUP BY day
 """
 
 
@@ -347,7 +336,7 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
             # After its rows, because a picture that no row names would never be deleted.
             (data_dir / "frames" / name).write_bytes(jpeg(image))
         if alert:
-            seen = ", ".join(f"{e.label} ({e.confidence:.2f})" for e in events)
+            seen = ", ".join(event.label for event in events)
             text = f"{timestamp(taken)}: {seen}\nPicture: {name}\nThis is not proof. To see everything: flask report"
             mail = f"AI Guardian: check student {student_id}", text
             threading.Thread(target=send_email_alert, args=mail, daemon=True).start()
@@ -416,10 +405,13 @@ def create_app(data_dir: str | Path = "dataset", detector=None) -> Flask:
         students = []
         for student in query("SELECT * FROM students WHERE id = ? OR ? IS NULL ORDER BY id", (student_id, student_id)):
             who = (student["id"],)
+            signed_in = query("SELECT timestamp FROM logs WHERE event = 'Student ' || ? || ' verified' ORDER BY id", who)
+            pictures = query("SELECT time, sign_in FROM pictures WHERE student_id = ? ORDER BY time", who)
             findings = query("SELECT * FROM detections WHERE student_id = ? ORDER BY id", who)
-            students.append((student, len(sign_ins(*who)), query(DAYS_SEEN, who), findings))
+            students.append((student, sort_into_days([moment for (moment,) in signed_in], pictures, findings)))
         page = data_dir / (f"report-{student_id}.html" if student_id else "report.html")
-        text = render_template("report.html", students=students, source=source, made=timestamp())
+        about = {"students": students, "made": timestamp(), "keep_days": f"{keep_days:g}"}
+        text = render_template("report.html", source=source, **about)
         page.write_text(text, encoding="utf-8")
         click.echo(f"Open {page.resolve()} in a browser.")
 

@@ -28,13 +28,15 @@ The page sends one picture every 2 seconds. A finding is logged when its confide
 
 ## The report
 
-`flask report` lists every registered student, also those who never signed in:
+`flask report` lists every registered student. For each day it shows:
 
+- **When the student signed in.** Opening the page again counts as a new sign-in.
+- **The pictures:** how many, and when the first and the last one came. A picture that is the same as the one before does not count.
+- **Time not seen:** all gaps of more than 10 seconds without a new picture, from the first sign-in of the day to the last picture, and when the longest one began. A closed page, a camera that is not allowed yet, stopped or frozen, a slow network and a busy server all look the same here. It is a fact and not a finding.
+- **Two sign-ins at once,** and for how long. This can be a second person, but also a second tab or a clock that was changed on the computer.
 - **Findings** with their pictures. A finding is not proof. Talk to the student first.
-- **When the student was seen**, for each day: the first and the last picture, and how long no new picture came, counting gaps of more than 10 seconds. A closed page, a stopped camera, a camera that keeps sending the same picture, a slow network and a busy server all look the same here. It is a fact and not a finding.
-- **Sign-ins:** how many, and whether pictures came from more than one window or device at the same time.
 
-A gap over midnight is not counted, because each day stands alone.
+Data is deleted after some time, so the report never says that a student did not sign in, only that nothing is stored. Each day stands alone, so a gap over midnight is not counted.
 
 ## Setup
 
@@ -74,7 +76,7 @@ Set these as environment variables.
 
 | Variable | Meaning |
 |---|---|
-| `THRESHOLD` | how sure the software must be before a finding counts, from 0 to 1; the default is 0.7. A lower value finds more and is wrong more often |
+| `THRESHOLD` | from 0 to 1, the default is 0.7. A lower value finds more and is wrong more often. It works for a phone, a book and a second person found by EfficientDet, where it is how sure the model is, and for looking left or right, where it is how far the head is turned. The other findings are yes or no, so it does not change them |
 | `KEEP_DAYS` | days after which findings, saved pictures and times are deleted; the default is 30 |
 | `SECRET_KEY` | signs the cookies of students who are signed in. Without it, a random key is made once and kept in `dataset/secret_key` |
 | `EMAIL_HOST`, `ADMIN_EMAIL` | turn on email alerts and say who gets them: at most one about each student in 10 minutes |
@@ -95,6 +97,7 @@ Set these as environment variables.
 ```
 app.py                 web server, database and email alerts
 detector.py            EfficientDet, face matching and head direction
+report.py              what the report says about each day
 templates/index.html   the page the student sees
 templates/report.html  the report for the examiner
 tests/                 pytest suite
